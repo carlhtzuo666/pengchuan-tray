@@ -34,10 +34,10 @@
     <Copyright>Copyright (c) 2026 ailinkfree</Copyright>
     <NeutralLanguage>zh-Hans</NeutralLanguage>
     <RepositoryUrl>https://github.com/carlhtzuo666/pengchuan-tray</RepositoryUrl>
-    <Version>0.2.6</Version>
-    <AssemblyVersion>0.2.6.0</AssemblyVersion>
-    <FileVersion>0.2.6.0</FileVersion>
-    <InformationalVersion>0.2.6</InformationalVersion>
+    <Version>0.2.12</Version>
+    <AssemblyVersion>0.2.12.0</AssemblyVersion>
+    <FileVersion>0.2.12.0</FileVersion>
+    <InformationalVersion>0.2.12</InformationalVersion>
 
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <PublishSingleFile>true</PublishSingleFile>
@@ -54,6 +54,23 @@
 
   <ItemGroup>
     <!-- 无第三方依赖：mDNS 用自建 MdnsClient（Makaretu.Dns.Multicast 在 .NET 10 上收不到应答，见 MdnsClient.cs 注释） -->
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- watchdog/ 是独立子项目（自己的 csproj 与 Program.cs），必须排除，
+         否则主项目默认的 **/*.cs 通配会把它的源码也编进来（两处 Main 冲突）。 -->
+    <Compile Remove="watchdog/**/*.cs" />
+    <None Remove="watchdog/**" />
+    <EmbeddedResource Remove="watchdog/**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- shellext/ 是独立的 COM 组件项目（Windows 11 主菜单扩展），同样必须排除：
+         它是 net10.0-windows 类库且带自己的 obj/ 生成文件，
+         被主项目通配进来会报 CS0579「重复的 AssemblyTitle / TargetFramework 特性」。 -->
+    <Compile Remove="shellext/**/*.cs" />
+    <None Remove="shellext/**" />
+    <EmbeddedResource Remove="shellext/**" />
   </ItemGroup>
 
   <ItemGroup>

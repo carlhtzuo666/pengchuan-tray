@@ -1,0 +1,415 @@
+using System.Net.WebSockets;
+using System.Text;
+using System.Text.Json;
+
+namespace PengchuanTray;
+
+/// <summary>
+/// 跨网鼠标中继客户端（方案 A）：托盘以 role=pc 加入房间（= 本机 PcQrId），
+/// 手机端同房推送触控板指令，这里收帧后交给 TrayContext 执行。
+///
+/// 与手机端 MouseRelayClient 共用协议（D:\tools\harness-personal\pengchuan-relay\README.md）：
+///  - 手机 → 电脑：move / click / active 帧；
+///  - 电脑 → 手机：pref 帧（lan = 手机走局域网队列，relay = 手机走中继推送）；
+///  - 中继 → 双端：peer 上下线通知，电脑收到 phone 上线要重发 pref。
+///
+/// 连接策略：常驻连接 + 指数退避重连（1s 起、5s 封顶）；
+/// 托盘退出时 StopAsync 主动断开。
+/// </summary>
+public sealed class MouseRelayClient : IDisposable
+{
+    /// <summary>
+    /// 中继地址由构造参数注入（来自 AppSettings.RelayUrl，可直接改 settings.json）。
+    /// 本类不再持有地址字面量——权威来源是 pengchuan-relay/relay-config.json。
+    /// </summary>
+    private readonly Uri _relayUri;
+
+    private readonly string _room;
+    private readonly Action<RemoteMouse> _onMouse;
+    private readonly Action<string> _log;
+    private readonly CancellationTokenSource _cts = new();
+    private Task? _loop;
+    private int _connected; // 0/1，Interlocked 判在线，供 SendPref 决定是否排队重发
+
+    /// <summary>中继连上后的回调：托盘据此立刻按当前发现状态发一次 pref</summary>
+    public Action? OnConnected { get; set; }
+
+    /// <summary>手机端（phone 角色）上线回调：托盘补发当前通道偏好</summary>
+    public Action? OnPhoneOnline { get; set; }
+
+    /// <summary>
+    /// 收到手机推送的文字/实时帧（方案 A 推送架构，2026-11-28）。
+    /// 在后台线程回调，调用方需自行封送；为 null 时该帧被忽略（仅靠轮询兜底）。
+    /// </summary>
+    public Action<RelayClip>? OnClip { get; set; }
+
+    /// <param name="room">房间号 = 本机 PcQrId（手机扫码后入同一房间）</param>
+    /// <param name="relayUrl">中继 WebSocket 地址（settings.json 的 relayUrl，默认值见 AppSettings）</param>
+    /// <param name="onMouse">收到手机触控板指令的回调（在后台线程执行，调用方需自行封送）</param>
+    public MouseRelayClient(string room, string relayUrl, Action<RemoteMouse> onMouse, Action<string> log)
+    {
+        _room = room;
+        // 地址非法直接抛给调用方（StartRelay 有 try/catch 会记日志），
+        // 这里不再写第二份默认地址——默认值只存在于 AppSettings.RelayUrl 一处。
+        if (!Uri.TryCreate(relayUrl, UriKind.Absolute, out var uri))
+        {
+            throw new ArgumentException($"中继地址非法：{relayUrl}", nameof(relayUrl));
+        }
+        _relayUri = uri;
+        _onMouse = onMouse;
+        _log = log;
+    }
+
+    /// <summary>中继当前是否在线</summary>
+    public bool IsConnected => Volatile.Read(ref _connected) == 1;
+
+    /// <summary>启动常驻连接循环（幂等）</summary>
+    public void Start()
+    {
+        if (_loop is not null && !_loop.IsCompleted)
+        {
+            return;
+        }
+        _loop = Task.Run(RunAsync);
+    }
+
+    /// <summary>
+    /// 自愈检查：由托盘定时调用。若连接循环已意外结束则重新拉起。
+    ///
+    /// 为什么要这一层：跨网触控板**完全**依赖这条循环，它一旦结束（未观察异常、
+    /// 线程池饥饿、底层 socket 异常逃逸等），进程还在、托盘图标还在，但永远收不到
+    /// 指令，用户只能重启——真机踩过（循环静默停摆 26 分钟无日志）。
+    /// 这层检查成本是一次属性读取，可以放心高频调用。
+    /// </summary>
+    public void EnsureRunning()
+    {
+        if (_cts.IsCancellationRequested)
+        {
+            return;
+        }
+        if (_loop is null || _loop.IsCompleted)
+        {
+            _log($"中继连接循环已停止（{( _loop is null ? "未启动" : $"状态={_loop.Status}" )}），自动重启");
+            _loop = Task.Run(RunAsync);
+        }
+    }
+
+    /// <summary>
+    /// 向手机声明通道偏好。发现局域网手机 → lan（指令走 30ms 轮询，不绕公网）；
+    /// 发现不到 → relay（手机改走中继推送，跨网唯一通路）。
+    /// 未在线时静默丢弃：下一次连上/对端上线会重发（协议已约定）。
+    /// </summary>
+    public void SendPref(bool lanReachable)
+    {
+        SendPrefCore(lanReachable, false);
+    }
+
+    /// <summary>
+    /// 强制重发通道偏好（忽略去重）。用于手机刚连上/对端上线等「新对端不知道当前偏好」的时机。
+    /// </summary>
+    public void ForcePref(bool lanReachable)
+    {
+        SendPrefCore(lanReachable, true);
+    }
+
+    private void SendPrefCore(bool lanReachable, bool force)
+    {
+        if (!IsConnected)
+        {
+            return;
+        }
+        var channel = lanReachable ? MouseProtocol.ChannelLan : MouseProtocol.ChannelRelay;
+        // 正常路径只在偏好真正变化时发送：触控板激活期间 tick 是 30ms，
+        // 每 tick 都发会把中继与链路刷爆（实测一秒 33 帧 pref）。
+        // force=true 时跳过该去重（新对端需要无条件知道当前偏好）。
+        if (!force && _lastPref == channel)
+        {
+            return;
+        }
+        _lastPref = channel;
+        _log($"通道偏好 -> {channel}（{(lanReachable ? "已发现手机，走局域网轮询" : "未发现手机，走公网中继")}）");
+        _ = SendAsync(new { kind = MouseProtocol.KindPref, channel });
+    }
+
+    /// <summary>上次已发送的通道偏好（去重：只在变化时发送）</summary>
+    private string _lastPref = string.Empty;
+
+    /// <summary>
+    /// 常驻重连循环。**这个方法永远不会因为异常而退出**（只会在 Stop/Dispose 时返回）——
+    /// 跨网触控板完全依赖这条循环存活，它一旦静默终止，用户看到的就是「触控板突然失效、
+    /// 重启才好」。真机踩过：网络切换期间中继连续返回 503 约 20 分钟后，循环停摆、
+    /// 26 分钟内没有任何日志，而进程本身还活着。
+    /// 因此最外层再包一层 while + catch-all：任何未预期异常都记录并继续。
+    /// </summary>
+    private async Task RunAsync()
+    {
+        while (!_cts.IsCancellationRequested)
+        {
+            try
+            {
+                await RunOnceAsync();
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                // 循环体本身崩溃（理论上不该发生）：记录后等一会儿重来，绝不让 Task 结束
+                _log($"中继循环异常（将自动重启）：{ex.GetType().Name}: {ex.Message}");
+                try
+                {
+                    await Task.Delay(2000, _cts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    private async Task RunOnceAsync()
+    {
+        var delayMs = 1000;
+        while (!_cts.IsCancellationRequested)
+        {
+            using var ws = new ClientWebSocket();
+            try
+            {
+                var url = $"{_relayUri}?room={Uri.EscapeDataString(_room)}&role={MouseProtocol.RolePc}";
+                await ws.ConnectAsync(new Uri(url), _cts.Token);
+                Volatile.Write(ref _connected, 1);
+                _sendWs = ws;
+                // 新连接上没有任何偏好声明，必须重置去重标记，否则重连后不会再发 pref
+                _lastPref = string.Empty;
+                _log($"中继已连接 room={_room}");
+                OnConnected?.Invoke();
+                delayMs = 1000;
+                await ReceiveLoopAsync(ws);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                _log($"中继断开：{ex.Message}");
+            }
+            finally
+            {
+                Volatile.Write(ref _connected, 0);
+                _sendWs = null;
+            }
+            try
+            {
+                await Task.Delay(delayMs, _cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            delayMs = Math.Min(delayMs * 2, 5000);
+        }
+    }
+
+    private async Task ReceiveLoopAsync(ClientWebSocket ws)
+    {
+        var buffer = new byte[2048];
+        var message = new StringBuilder();
+        while (ws.State == WebSocketState.Open && !_cts.IsCancellationRequested)
+        {
+            var result = await ws.ReceiveAsync(buffer, _cts.Token);
+            if (result.MessageType == WebSocketMessageType.Close)
+            {
+                return;
+            }
+            if (result.MessageType != WebSocketMessageType.Text)
+            {
+                continue;
+            }
+            message.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
+            if (!result.EndOfMessage)
+            {
+                continue;
+            }
+            var text = message.ToString();
+            message.Clear();
+            HandleFrame(ws, text);
+        }
+    }
+
+    /// <summary>处理中继下行帧：手机指令直接执行，peer 上线时重发通道偏好</summary>
+    private void HandleFrame(ClientWebSocket ws, string text)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            var root = doc.RootElement;
+            if (!root.TryGetProperty("kind", out var kindEl) || kindEl.ValueKind != JsonValueKind.String)
+            {
+                return;
+            }
+            var kind = kindEl.GetString();
+            if (kind == MouseProtocol.KindHello)
+            {
+                // 手机刚连上：立即按当前 mDNS 发现状态强制回一次偏好。
+                // 这修复了「电脑先连上、pref 早已发完，手机后连上收不到」的时序缺陷——
+                // 跨网时手机会一直停在默认通道，指令全丢（真机实测）。
+                OnPhoneOnline?.Invoke();
+                return;
+            }
+            if (kind == MouseProtocol.KindPeer)
+            {
+                var role = root.TryGetProperty("role", out var roleEl) ? roleEl.GetString() : null;
+                var online = root.TryGetProperty("online", out var onlineEl) && onlineEl.ValueKind == JsonValueKind.True;
+                if (role == MouseProtocol.RolePhone && online)
+                {
+                    // 手机上线：新连上的对端不知道当前偏好，必须无条件重发一次
+                    OnPhoneOnline?.Invoke();
+                }
+                return;
+            }
+            // 文字/实时帧推送（方案 A，2026-11-28）：手机主动推来，不依赖托盘能否访问手机 HTTP
+            if (kind == MouseProtocol.KindClip)
+            {
+                // 收到就留痕：排查「手机说发了、电脑说没收到」时必须能区分
+                // 「帧没到」与「到了但解析/处理失败」（2026-11-29）。
+                var clip = ParseRelayClip(root);
+                if (clip is null)
+                {
+                    _log("[中继] 收到 clip 帧但解析失败（缺 clipId 或字段非法）");
+                    return;
+                }
+                if (OnClip is null)
+                {
+                    _log($"[中继] 收到 clip 帧但无处理回调，丢弃 id={clip.Id}");
+                    return;
+                }
+                _log($"[中继] 收到 clip 帧 id={clip.Id} fileDeliver={clip.FileDeliver}");
+                OnClip.Invoke(clip);
+                return;
+            }
+            if (kind is not (MouseProtocol.KindMove or MouseProtocol.KindClick or MouseProtocol.KindActive))
+            {
+                return;
+            }
+            var active = root.TryGetProperty("active", out var activeEl) && activeEl.ValueKind == JsonValueKind.True;
+            var dx = root.TryGetProperty("dx", out var dxEl) && dxEl.TryGetInt32(out var dxv) ? dxv : 0;
+            var dy = root.TryGetProperty("dy", out var dyEl) && dyEl.TryGetInt32(out var dyv) ? dyv : 0;
+            var clicks = root.TryGetProperty("clicks", out var cEl) && cEl.TryGetInt32(out var cv) ? cv : 0;
+            _onMouse(new RemoteMouse(kind!, active, dx, dy, clicks));
+        }
+        catch (JsonException)
+        {
+            // 半截/非法帧丢弃，不影响连接
+        }
+    }
+
+    /// <summary>
+    /// 解析手机推来的文字/实时帧（方案 A）。字段缺失按保守默认：
+    /// realtime 缺省 false＝按「普通发送」处理，宁可多注入一次也不静默丢字。
+    /// 缺 clipId 视为非法帧，返回 null 丢弃（不影响连接）。
+    /// </summary>
+    private static RelayClip? ParseRelayClip(JsonElement root)
+    {
+        if (!root.TryGetProperty("clipId", out var idEl) || !idEl.TryGetInt64(out var id))
+        {
+            return null;
+        }
+        var text = root.TryGetProperty("text", out var tEl) && tEl.ValueKind == JsonValueKind.String
+            ? tEl.GetString() ?? string.Empty
+            : string.Empty;
+        var enter = root.TryGetProperty("enter", out var eEl) && eEl.ValueKind == JsonValueKind.True;
+        var mode = root.TryGetProperty("mode", out var mEl) && mEl.ValueKind == JsonValueKind.String
+            ? mEl.GetString() ?? string.Empty
+            : string.Empty;
+        var fileDeliver = root.TryGetProperty("fileDeliver", out var fEl) && fEl.ValueKind == JsonValueKind.True;
+        var realtime = root.TryGetProperty("realtime", out var rEl) && rEl.ValueKind == JsonValueKind.True;
+        var names = new List<string>();
+        if (root.TryGetProperty("fileNames", out var nEl) && nEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var one in nEl.EnumerateArray())
+            {
+                if (one.ValueKind == JsonValueKind.String)
+                {
+                    var s = one.GetString();
+                    if (!string.IsNullOrWhiteSpace(s))
+                    {
+                        names.Add(s!);
+                    }
+                }
+            }
+        }
+        return new RelayClip(id, text, enter, mode, fileDeliver, names.ToArray(), realtime);
+    }
+
+    private async Task SendAsync(object frame)    {
+        // 发送互斥：WebSocket 不允许并发 Send
+        lock (this)
+        {
+            _pending = frame;
+            _ = DrainSendAsync();
+        }
+    }
+
+    private object? _pending;
+    private bool _sending;
+
+    private async Task DrainSendAsync()
+    {
+        if (_sending)
+        {
+            return;
+        }
+        _sending = true;
+        try
+        {
+            while (true)
+            {
+                object? frame;
+                lock (this)
+                {
+                    frame = _pending;
+                    _pending = null;
+                }
+                if (frame is null)
+                {
+                    return;
+                }
+                // 发送用独立短连接状态检查：这里借由字段持有当前 ws 不便，
+                // 简化为失败即弃（pref 类帧会由 peer/重连事件补发，指令帧手机会持续推）
+                if (_sendWs is null || _sendWs.State != WebSocketState.Open)
+                {
+                    return;
+                }
+                var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(frame));
+                await _sendWs.SendAsync(bytes, WebSocketMessageType.Text, true, _cts.Token);
+            }
+        }
+        catch
+        {
+            // 发送失败静默：下一次重连后事件会补发
+        }
+        finally
+        {
+            _sending = false;
+        }
+    }
+
+    private ClientWebSocket? _sendWs;
+
+    public void Dispose()
+    {
+        _cts.Cancel();
+        try
+        {
+            _loop?.Wait(TimeSpan.FromSeconds(2));
+        }
+        catch
+        {
+            // 取消等待超时不影响退出
+        }
+        _cts.Dispose();
+    }
+}

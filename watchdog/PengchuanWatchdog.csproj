@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    贴传托盘看门狗（事件驱动保活）。
+    独立的小程序：只做「启动托盘 → 阻塞等它退出 → 判断是否该拉起」，
+    空闲时零 CPU、无定时器（严格遵守 §16 禁止周期性拉起的规范）。
+  -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <RootNamespace>PengchuanWatchdog</RootNamespace>
+    <AssemblyName>PengchuanWatchdog</AssemblyName>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <Product>贴传助手看门狗</Product>
+    <Company>ailinkfree</Company>
+    <Version>0.1.0</Version>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="Program.cs" />
+  </ItemGroup>
+
+</Project>

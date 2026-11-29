@@ -16,7 +16,13 @@ namespace PengchuanTray;
 /// </summary>
 public sealed class TrayContext : ApplicationContext
 {
-    private const string CloudPickupUrl = "https://share.ailinkfree.com/t/";
+    /// <summary>
+    /// 贴传站点域名（托盘端唯一事实源）。
+    /// 与手机端 harmony-share\...\common\Constants.ets 的 SITE_HOST、
+    /// module.json5 的 Application Linking host 必须一致——改域名时三处同步。
+    /// </summary>
+    private const string SiteBase = "https://share.ailinkfree.com";
+    private const string CloudPickupUrl = SiteBase + "/t/";
     /// <summary>
     /// 文件投递时，若发件箱里没有「未接收过」的新文件（自动接收已全部拉过），
     /// 最多回溯投递最近这么多个，避免用户的「发送文件」操作静默无响应。
@@ -51,22 +57,122 @@ public sealed class TrayContext : ApplicationContext
     /// <summary>触控板激活时的轮询间隔：拖拽要跟手，必须比实时同步更快</summary>
     private const int MousePollMs = 30;
 
+    /// <summary>
+    /// 最后一次「发现且 ping 验证成功」的手机。理由（2026-11-21 真实故障）：
+    /// 发现机制（mDNS 5353 / 自定义组播）依赖本机网络环境，**并不可靠**——
+    /// Windows 上 5353 常被系统 svchost 与旧版 Store 托盘占据，多播包会被抢走；
+    /// 且手机切后台后 JS 定时器被系统暂停，组播/通告会停发（长时任务只保进程不保定时器）。
+    /// 一旦发现结果变 null，文字轮询与发件箱轮询就全部直接返回，
+    /// 表现为「边打边传 / 发送文字 / 上传文件突然全断」。
+    /// 因此链路不能以「发现」为唯一前提：只要曾经 ping 通，就一直用它，
+    /// 直到**请求真的失败**才在验证后丢弃（手机切后台时 HTTP 服务仍活着，必须继续用）。
+    /// </summary>
+    private DiscoveredPhone? _lastKnownPhone;
+    /// <summary>上次「兜底请求失败后验证」的时间（UTC）：限制验证频率，避免每次失败都 ping</summary>
+    private DateTime _lastVerifyAtUtc = DateTime.MinValue;
+    /// <summary>兜底验证的最小间隔：两次失败验证至少隔 15 秒</summary>
+    private static readonly TimeSpan VerifyMinGap = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// 解析当前应轮询的手机：优先实时发现结果；发现不到时退回「最后已知可用」的那台。
+    /// **不设固定有效期**——手机切后台会停发通告，但其 HTTP 服务仍可用（长时任务保活），
+    /// 此时必须继续用兜底地址轮询；手机下线/换地址由轮询失败触发验证后丢弃。
+    /// </summary>
+    private DiscoveredPhone? ResolvePhone()
+    {
+        return _discovery.Current ?? _lastKnownPhone;
+    }
+
+    /// <summary>记录「已验证可用」的手机（ping 成功后调用）</summary>
+    private void RememberPhone(DiscoveredPhone phone)
+    {
+        _lastKnownPhone = phone;
+        _lastVerifyAtUtc = DateTime.MinValue;
+    }
+
+    /// <summary>
+    /// 兜底手机请求失败后的验证：ping 不通则丢弃兜底，等待重新发现。
+    /// 带 15 秒节流——轮询每 500ms 一次，不能每次失败都发起 ping。
+    /// </summary>
+    private async Task VerifyLastKnownAsync(DiscoveredPhone phone, string where)
+    {
+        if (!ReferenceEquals(phone, _lastKnownPhone))
+        {
+            return; // 兜底已被更新（重新发现成功），无需验证
+        }
+        var now = DateTime.UtcNow;
+        if (now - _lastVerifyAtUtc < VerifyMinGap)
+        {
+            return;
+        }
+        _lastVerifyAtUtc = now;
+        if (await _phone.PingAsync(phone, timeoutMs: 600))
+        {
+            return; // ping 仍通：只是本轮请求偶发失败，继续用
+        }
+        Log($"兜底手机 {phone.Display} ping 失效（{where}），丢弃等待重新发现");
+        _lastKnownPhone = null;
+    }
+
     private readonly ToolStripMenuItem _statusItem;
     private readonly ToolStripMenuItem _openLanItem;
     private readonly ToolStripMenuItem _receiveItem;
     private readonly ToolStripMenuItem _autoOpenItem;
     private readonly ToolStripMenuItem _autoDownloadItem;
     private readonly ToolStripMenuItem _startupItem;
+    /// <summary>资源管理器右键菜单开关（右键文件 → 发送到手机）</summary>
+    private readonly ToolStripMenuItem _shellItem;
     private readonly ToolStripMenuItem _qrStickerItem;
     private readonly ToolStripMenuItem _qrUniversalItem;
     private readonly ToolStripMenuItem _qrListenItem;
     private readonly ToolStripMenuItem _autoClipItem;
-    private readonly QrOfferClient _qrClient = new();
+    /// <summary>扫码会合客户端（构造函数中用 AppSettings.ApiBaseUrl 装配）</summary>
+    private readonly QrOfferClient _qrClient;
+    /// <summary>
+    /// 跨网鼠标中继（方案 A）：与手机同房（= 本机 PcQrId）收触控板指令。
+    /// 房间号没有就不启动（首次生成 PcQrId 后由 EnsureQrId 触发）。
+    /// </summary>
+    private MouseRelayClient? _relay;
+    /// <summary>
+    /// UI 线程封送：中继回调在后台线程，改 _ticker 必须回 UI 线程。
+    /// 注意：TrayContext 在 Application.Run 之前构造，此时 SynchronizationContext.Current 为 null，
+    /// 所以延迟到消息泵启动后再捕获（见 MarkPumpReady）；未就绪期间直接丢弃指令，
+    /// 避免「静默 Post 到 null 上下文」这种查不出来的丢帧。
+    /// </summary>
+    private SynchronizationContext? _ui;
+    private int _pumpReady;
+
+    /// <summary>消息泵已启动：由 Program 在 Application.Run 后调用，捕获 UI 线程上下文</summary>
+    public void MarkPumpReady()
+    {
+        _ui = SynchronizationContext.Current;
+        Interlocked.Exchange(ref _pumpReady, 1);
+        Log($"UI 上下文已就绪：{(_ui is null ? "null（中继指令将退化为后台线程执行）" : _ui.GetType().Name)}");
+    }
+
+    private void RunOnUi(Action action)
+    {
+        if (Volatile.Read(ref _pumpReady) == 0)
+        {
+            // 消息泵未起：此刻还不会有触控板操作，直接执行在调用线程也可（不碰 UI 控件）
+            action();
+            return;
+        }
+        var ui = _ui;
+        if (ui is null)
+        {
+            action();
+            return;
+        }
+        ui.Post(_ => action(), null);
+    }
 
     private string? _openedToken;
     private string? _openedCloudToken;
     private bool _receiving;
     private bool _exiting;
+    /// <summary>右键发送的管道监听取消源（随托盘退出而取消）</summary>
+    private readonly CancellationTokenSource _sendCts = new();
     private bool _qrChecking;
     private readonly HashSet<string> _opening = new();
     private readonly object _openGate = new();
@@ -76,6 +182,47 @@ public sealed class TrayContext : ApplicationContext
     private bool _polling;
     /** 已处理的最大文字 id：按 id 去重，避免同一条反复写剪贴板 */
     private long _lastClipId;
+    /// <summary>
+    /// 心跳诊断（2026-11-28 补）：tick 是否还在跑、手机是否还认得出来、闸门是否卡住。
+    /// 此前日志静默无法区分「定时器死了」还是「定时器活着但取不到帧」，
+    /// 直接导致多轮排查走偏。每 10 秒最多记一行，属既有轮询内的诊断输出，
+    /// 不新增任何定时器（§16）。
+    /// </summary>
+    private long _tickCount;
+    private DateTime _lastHeartbeatUtc = DateTime.MinValue;
+    /// <summary>
+    /// 投递互斥：正常路径（PollClipAsync 的 fileDeliver 分支）与补偿重放
+    /// （ReplayPendingDeliveriesAsync）都会调 DeliverFilesAsync。
+    /// 两者若并发跑，同一批文件会被粘贴两次（真机实测：13:33:59 连贴两次）。
+    /// 用一把锁把「投递动作」串行化，配合 _deliveredClipIds 去重即可。
+    /// </summary>
+    private readonly SemaphoreSlim _deliverGate = new(1, 1);
+
+    /** 已成功投递过的投递帧 id：防止补偿重放把同一条反复投递 */
+    private readonly HashSet<long> _deliveredClipIds = new();
+    /** 补偿重放连续失败次数（指数退避用，成功一次清零） */
+    private int _replayFailures;
+    /// <summary>补偿重放是否正在执行（防止 tick 高频触发导致请求堆积）</summary>
+    private bool _replayBusy;
+    /** 补偿重放在此时间点之前不再尝试（退避窗口） */
+    private DateTime _replayNotBeforeUtc = DateTime.MinValue;
+
+    /**
+     * 已注入过的帧 id（中继推送 + HTTP 轮询两条路径共用，2026-11-28 方案 A）。
+     *
+     * 为什么必须去重：让同一帧可能两路都到——中继推送先到并注入，
+     * 而手机端在该帧被 ack 之前，HTTP 轮询仍会取到同一条；
+     * 不判重就会把同一段文字注入两遍（真机表现为「字重复堆叠」）。
+     */
+    private readonly HashSet<long> _appliedClipIds = new();
+    /** 去重集合的插入顺序：超上限时淘汰最旧 id，避免长跑内存无限增长 */
+    private readonly Queue<long> _appliedClipOrder = new();
+    /// <summary>去重集合的互斥锁：推送（后台线程）与轮询（另一后台线程）会并发读写</summary>
+    private readonly object _appliedClipLock = new();
+    /// <summary>文字轮询异常的日志节流时间（30 秒最多记一次，见 PollClipAsync 的 catch）</summary>
+    private DateTime _clipPollErrorAtUtc = DateTime.MinValue;
+    private const int AppliedClipCapacity = 500;
+
     /**
      * 上次轮询所用手机的令牌。
      * 手机端应用重启会换新令牌并重置文字 id 序列，此时必须把 _lastClipId 归零，
@@ -100,6 +247,8 @@ public sealed class TrayContext : ApplicationContext
 
     public TrayContext()
     {
+        // 云函数基址从设置注入（字段初始化器不能引用 _settings，只能在构造体内装配）
+        _qrClient = new QrOfferClient(_settings.ApiBaseUrl);
         _statusItem = new ToolStripMenuItem("手机：未发现（贴一下电脑上的 NFC 标签）") { Enabled = false };
         _openLanItem = new ToolStripMenuItem("打开手机局域网页", null, (_, _) => OpenLanPage()) { Enabled = false };
         _receiveItem = new ToolStripMenuItem("接收文件（下载手机发件箱）", null, async (_, _) => await ReceiveAsync());
@@ -114,6 +263,13 @@ public sealed class TrayContext : ApplicationContext
         _startupItem = new ToolStripMenuItem("开机自动启动", null, (_, _) => ToggleStartup())
         {
             Checked = IsStartupEnabled()
+        };
+        // 资源管理器右键菜单开关（2026-11-27）：装/卸「发送到手机」右键项。
+        // 默认不自动装——改用户注册表必须是显式动作；用户在这里勾一次即可。
+        _shellItem = new ToolStripMenuItem(
+            "资源管理器右键菜单（发送到手机）", null, (_, _) => ToggleShellIntegration())
+        {
+            Checked = ShellIntegration.IsInstalled()
         };
         _qrStickerItem = new ToolStripMenuItem("显示/打印扫码贴纸", null, (_, _) => ShowQrSticker());
         _qrUniversalItem = new ToolStripMenuItem("显示/打印通用贴纸（手机电脑通用）", null, (_, _) => ShowUniversalSticker());
@@ -136,6 +292,12 @@ public sealed class TrayContext : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_openLanItem);
         menu.Items.Add(_receiveItem);
+        // 电脑 → 手机：主动选文件发送（2026-11-27）。
+        // 为什么要这个入口：Windows 11 把注册表右键动词收进「显示更多选项」，
+        // 而系统自带的 Phone Link 有一个同名「发送到手机」，用户很容易点错。
+        // 托盘菜单里放一个显式入口，是**不依赖资源管理器菜单**的可靠通道。
+        menu.Items.Add(new ToolStripMenuItem(
+            "发送文件到手机…", null, async (_, _) => await SendFilesPickedAsync()));
         menu.Items.Add(_qrStickerItem);
         menu.Items.Add(_qrUniversalItem);
         menu.Items.Add(_qrListenItem);
@@ -146,6 +308,7 @@ public sealed class TrayContext : ApplicationContext
         menu.Items.Add(_autoClipItem);
         menu.Items.Add(_realtimeItem);
         menu.Items.Add(_startupItem);
+        menu.Items.Add(_shellItem);
         menu.Items.Add(new ToolStripMenuItem("打开下载文件夹", null, (_, _) => OpenFolder(_settings.ResolvedDownloadFolder)));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripMenuItem("退出", null, (_, _) => ExitApp()));
@@ -160,6 +323,25 @@ public sealed class TrayContext : ApplicationContext
 
         _discovery.Changed += OnPhoneChanged;
         _discovery.Start();
+        // 网络变化监听（2026-11-26 换 Wi-Fi 失联根治）：
+        // 换网后手机 IP 通常会变，旧发现结果必须立刻作废，否则托盘会拿着旧 IP
+        // 每 0.5 秒重试一次（实测刷屏几千行），并且因为 _current != null 短路了
+        // HTTP 探测与组播重建，反而拖慢恢复。
+        // 用 .NET 的 NetworkChange（事件驱动，AGENTS §16 允许），不是定时轮询。
+        try
+        {
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnNetworkAddressChanged;
+        }
+        catch (Exception ex)
+        {
+            Log($"注册网络变化监听失败：{ex.Message}");
+        }
+        // 跨网鼠标中继：房间号 = 本机 PcQrId（手机扫同码入同一房间）
+        StartRelay();
+        // 右键「发送到手机」的投递通道（2026-11-26）：
+        // 外部信使进程（--send）把文件路径经命名管道交给我们，由本进程负责上传。
+        // 本进程已持有发现结果与 HTTP 客户端，因此不必重复发现、也不会抢组播端口。
+        StartSendListener();
         // 把 mDNS 是否降级写进日志：5353 被占用时发现能力会明显下降，
         // 这是「碰了标签电脑没反应」的常见原因之一，必须可见而不是静默。
         Log(_discovery.IsMdnsUnicastFallback
@@ -170,6 +352,14 @@ public sealed class TrayContext : ApplicationContext
         // 没有 NFC 通路，不常驻就永远发现不了手机。用户之后可在菜单里取消。
         // 用计划任务而非 Run 键，是为了避开「未签名 exe + Run 键」这个 EDR 高频告警组合。
         EnsureDefaultStartup();
+        // 已装过右键菜单的用户：启动时**刷新注册项**即可。
+        // 目的：程序改名/换路径/菜单文案调整后，老注册表值会自动跟上。
+        // 这里只做轻量刷新（不检查 MSIX 包，避免起 PowerShell 阻塞 UI 线程）。
+        if (ShellIntegration.IsInstalled())
+        {
+            var refresh = ShellIntegration.RefreshRegistryOnly();
+            Log(refresh.Ok ? "已刷新右键菜单注册项" : $"刷新右键菜单失败：{refresh.Message}");
+        }
 
         // 启动提示：Windows 11 默认把新图标收进托盘溢出区，提示用户去哪里找
         var startupTip = IsStartupEnabled() ? "已开启登录自动启动。" : "需要登录自启可在托盘菜单勾选。";
@@ -178,6 +368,18 @@ public sealed class TrayContext : ApplicationContext
 
         _ticker.Tick += (_, _) =>
         {
+            // 心跳诊断（每 10 秒最多一行）：这是区分「定时器死了」与「定时器活着但取不到帧」
+            // 的唯一手段。前者=UI 线程被阻塞（如 PowerShell 同步等待、弹窗、跨线程 Invoke 死锁），
+            // 后者=手机未被发现或闸门卡住。缺了这行，日志静默时完全无从下手（2026-11-28）。
+            _tickCount++;
+            if ((DateTime.UtcNow - _lastHeartbeatUtc).TotalSeconds >= 10)
+            {
+                _lastHeartbeatUtc = DateTime.UtcNow;
+                var hbPhone = ResolvePhone();
+                Log($"[心跳] tick={_tickCount} 手机={(hbPhone is null ? "未发现" : hbPhone.Host)}"
+                    + $" 文字轮询占用={_clipPolling} 投递锁占用={_deliverGate.CurrentCount == 0}"
+                    + $" 接收中={_receiving} 重放={_replayBusy}");
+            }
             RefreshStatus();
             _ = CheckQrOfferAsync();
             // 持续轮询发件箱：只靠「发现手机」那一次下载会漏掉真正的主流程——
@@ -188,12 +390,44 @@ public sealed class TrayContext : ApplicationContext
             _ = PollClipAsync();
             // 触控板激活时才轮询鼠标指令（未激活时这次调用立即返回，零开销）
             _ = PollMouseAsync();
+            // 补偿重放：之前因「找不到手机」而挂起的投递帧，重连后优先补投
+            _ = ReplayPendingDeliveriesAsync();
+            // 通道偏好周期校正：PhoneDiscovery 只在「发现/丢失」事件时回调，
+            // 而「手机切后台/离开同一 Wi-Fi」不一定会触发事件（mDNS 记录有缓存），
+            // 因此这里每 tick 按当前发现结果补发一次（SendPref 内部已按变化去重，不刷屏）。
+            _relay?.SendPref(_discovery.Current is not null);
+            // 组播监听自愈：仅在「曾收到过、但长时间无包」时重建（事件驱动，非常驻轮询）
+            _discovery.HealLanIfStale();
+            // A2 HTTP 主动探测（2026-11-26）：组播在很多家用 AP 上被完全禁用
+            //（实测连标准 mDNS 224.0.0.251:5353 都收不到包），此时只有 TCP 单播可靠。
+            // 仅在「尚未发现手机」时真正探测，内部还有 8 秒限流。
+            _ = _discovery.ProbeHttpAsync();
+            // 中继连接循环自愈：跨网触控板完全依赖这条循环，它若静默结束，
+            // 进程和托盘图标都还在但永远收不到指令（真机踩过）。这里每 tick 检查一次
+            //（仅读一个 Task 状态，开销可忽略），发现已停止就自动拉起。
+            _relay?.EnsureRunning();
         };
         // 启动时按持久化的「实时同步输入」开关决定轮询节奏：
         // 开启则 500ms（打字要跟手），关闭则 2000ms（省电，点发送才传）。
         _ticker.Interval = _settings.RealtimeSync ? RealtimePollMs : NormalPollMs;
         _ticker.Start();
         RefreshStatus();
+    }
+
+    /// <summary>
+    /// 系统网络地址变化（换 Wi-Fi / 断网 / 重连）回调。
+    /// 清空过期发现结果，并立刻触发一轮 HTTP 探测，加速重连（AGENTS §16：事件驱动）。
+    /// </summary>
+    private void OnNetworkAddressChanged(object? sender, EventArgs e)
+    {
+        if (_exiting)
+        {
+            return;
+        }
+        Log("系统网络地址已变化（换网/重连），清空旧发现结果并重新探测");
+        _discovery.ClearStale();
+        // 清空后立即探一轮，不必等下一个 tick；探测内部有 8 秒限流
+        _ = _discovery.ProbeHttpAsync();
     }
 
     private void OnPhoneChanged(DiscoveredPhone? phone)
@@ -203,6 +437,9 @@ public sealed class TrayContext : ApplicationContext
             return;
         }
         RefreshStatus();
+        // 发现状态变化 → 立刻告知手机走哪条通道：
+        // 发现到手机（同网）→ lan，手机指令走 30ms 轮询；发现不到 → relay，走公网中继。
+        _relay?.SendPref(phone is not null);
         if (phone is null)
         {
             return;
@@ -236,6 +473,8 @@ public sealed class TrayContext : ApplicationContext
                 if (await _phone.PingAsync(phone, timeoutMs: 600))
                 {
                     Log($"ping 成功 {phone.Display}");
+                    // 记下这台「已验证可用」的手机：之后即使发现结果掉线，轮询仍能用它
+                    RememberPhone(phone);
                     Notify("手机已就绪", $"局域网直连 {phone.Display}（不消耗云流量）");
                     if (_settings.AutoOpenBrowser && _openedToken != phone.Token)
                     {
@@ -399,7 +638,7 @@ public sealed class TrayContext : ApplicationContext
         {
             return;
         }
-        var phone = _discovery.Current;
+        var phone = ResolvePhone();
         if (phone is null)
         {
             return;
@@ -422,7 +661,10 @@ public sealed class TrayContext : ApplicationContext
         }
         catch
         {
-            // 轮询失败静默：手机可能刚切后台/服务刚停，下一个 tick 会重试
+            // 轮询失败静默：手机可能刚切后台/服务刚停，下一个 tick 会重试。
+            // 若用的是兜底地址（发现已丢失），失败时验证一次：ping 不通才丢弃，
+            // 否则继续用（手机切后台时服务仍活，通告停发但轮询要保持）。
+            await VerifyLastKnownAsync(phone, "发件箱轮询");
         }
         finally
         {
@@ -446,7 +688,7 @@ public sealed class TrayContext : ApplicationContext
         {
             return;
         }
-        var phone = _discovery.Current;
+        var phone = ResolvePhone();
         if (phone is null)
         {
             return;
@@ -460,14 +702,36 @@ public sealed class TrayContext : ApplicationContext
                 _clipToken = phone.Token;
                 _lastClipId = 0;
             }
-            var clip = await _phone.GetLatestClipAsync(phone, _lastClipId);
-            if (clip is null || clip.Id <= _lastClipId)
+            // since 固定传 0，**不再用本地游标过滤**（2026-11-28 重大故障修复）。
+            //
+            // 原做法：GetLatestClipAsync(phone, _lastClipId) + `clip.Id <= _lastClipId` 跳过。
+            // 手机端旧实现是「从最新往前找未送达」，于是当电脑先消费了较新的一条（id 更大），
+            // 游标前移后**较旧但未送达的帧永远满足不了 id > sinceId**，再也不会被返回；
+            // 而补偿重放只覆盖 fileDeliver 帧，普通文字帧没有恢复路径 → 永久卡死，
+            // 表现为「文字/边打边传发不过去」。手机端已改为最旧优先，
+            // 这里配合传 0，让「未送达（delivered=false）」成为唯一事实源：
+            // 每轮取最早未送达的那条，处理完 ack 后下一轮自然推进。
+            var clip = await _phone.GetLatestClipAsync(phone, 0);
+            if (clip is null)
             {
                 return;
             }
-            // 先登记 id 再处理：即使 ack 失败也不会同一条反复注入
+            // 仍记录最新处理过的 id（日志/排查用），但不再用它做过滤
             _lastClipId = clip.Id;
+            // 中继推送路径可能已经把这一帧注入过了（推送比轮询快）：
+            // 此时只需补一个 ack 把手机端队列清干净，绝不能再注入一遍，
+            // 否则同一段文字会重复堆叠（2026-11-28 方案 A 去重）。
+            if (IsClipApplied(clip.Id))
+            {
+                await _phone.AckClipAsync(phone, clip.Id);
+                return;
+            }
+            MarkClipApplied(clip.Id);
             var target = TextInjector.IsSupported ? TextInjector.DescribeForegroundWindow() : "(非 Windows)";
+            // 取帧心跳：确认「帧到底有没有被托盘取到」。之前缺失这行，
+            // 导致「队列已空但屏幕无字」时无法判断是没取到还是取了没注入（2026-11-28 补）。
+            Log($"[取帧] id={clip.Id} realtime={clip.Realtime} enter={clip.Enter}"
+                + $" fileDeliver={clip.FileDeliver} len={clip.Text.Length} target=[{target}]");
             // 实时同步输入：手机端每次打字停顿都推一条「当前完整文本」，
             // 这里与「电脑端已注入的文本」做差分，只补差异部分（含退格删除），
             // 避免每次整段重打导致重复堆叠。纯回车/文件投递仍走下面的常规分支。
@@ -538,13 +802,40 @@ public sealed class TrayContext : ApplicationContext
             // 放在 ack 之前执行，投递结果（成功/降级）能一并告知用户。
             if (clip.FileDeliver)
             {
-                await DeliverFilesAsync(phone, clip.FileNames);
+                // 与补偿重放互斥（同一批文件不能被粘贴两次）；拿不到锁就跳过，
+                // 该帧尚未 ack，补偿路径下个 tick 会接手投递。
+                if (await _deliverGate.WaitAsync(0))
+                {
+                    try
+                    {
+                        await DeliverFilesAsync(phone, clip.FileNames);
+                        // 登记已投递：补偿重放据此跳过，避免同一条被投两次
+                        _deliveredClipIds.Add(clip.Id);
+                    }
+                    finally
+                    {
+                        _deliverGate.Release();
+                    }
+                }
+                else
+                {
+                    return; // 让补偿路径处理，不 ack
+                }
             }
             await _phone.AckClipAsync(phone, clip.Id);
         }
-        catch
+        catch (Exception ex)
         {
-            // 轮询失败静默：手机可能刚切后台/服务刚停，下一个 tick 会重试
+            // 轮询失败不再完全静默（2026-11-29 补）：此前这里是裸 catch，
+            // 导致「手机在推、队列空了、托盘却零日志」这种矛盾现象无从定位。
+            // 限流：同一条链路 30 秒内最多记一次，避免手机冻结期刷屏。
+            if ((DateTime.UtcNow - _clipPollErrorAtUtc).TotalSeconds >= 30)
+            {
+                _clipPollErrorAtUtc = DateTime.UtcNow;
+                Log($"[文字轮询异常] {ex.GetType().Name}: {ex.Message}");
+            }
+            // 兜底地址失败时验证（15 秒节流），ping 通则继续用，不通才丢弃。
+            await VerifyLastKnownAsync(phone, "文字轮询");
         }
         finally
         {
@@ -645,6 +936,266 @@ public sealed class TrayContext : ApplicationContext
     }
 
     /// <summary>
+    /// 补偿重放：把「尚未送达的文件投递帧」重新消费掉。
+    ///
+    /// 要治的竞态（2026-11-25「+号上传文件点完没反应」）：
+    ///   手机点「+」选完文件 → addFile 入发件箱 + pushClip(fileDeliver=true, id=A)
+    ///   → 若托盘此前已 ack 了一条 id 更大的实时帧 B（A &lt; B，比如用户随后又打了字）
+    ///   → _lastClipId 前进到 B → GetLatestClipAsync(since=B) 永远看不到 A
+    ///   → A 这条投递帧被永久跳过，用户看到「点了 + 号毫无反应」。
+    ///
+    /// 修法：不再依赖 id 顺序。直接问手机「还有哪些投递帧没送达」（与 id 无关），
+    /// 逐个投递。投过的 id 记进 _deliveredClipIds，避免反复粘贴同一批文件。
+    /// </summary>
+    private async Task ReplayPendingDeliveriesAsync()
+    {
+        if (_receiving || _exiting || !_settings.AutoDownloadOutbox)
+        {
+            return;
+        }
+        // 重入守卫（2026-11-28 补）：tick 每 0.5 秒触发一次，而一次网络请求要好几秒，
+        // 加上「先取数据后拿锁」之后多个调用会并发堆积（实测手机无响应时 40 秒内
+        // 累计 30 次失败）。加这个标志保证同一时刻只有一次补偿重放在跑。
+        if (_replayBusy)
+        {
+            return;
+        }
+        // 退避窗口内不重试：避免掉线期间每 0.5 秒打一次网络并刷日志
+        if (DateTime.UtcNow < _replayNotBeforeUtc)
+        {
+            return;
+        }
+        var phone = ResolvePhone();
+        if (phone is null)
+        {
+            return; // 手机掉线中：下个 tick 再试，投递帧仍在手机端队列里不会丢
+        }
+        _replayBusy = true;
+        try
+        {
+            await ReplayCoreAsync(phone);
+        }
+        finally
+        {
+            _replayBusy = false;
+        }
+    }
+
+    /// <summary>补偿重放的主体（由 <see cref="ReplayPendingDeliveriesAsync"/> 做重入与退避控制）</summary>
+    private async Task ReplayCoreAsync(DiscoveredPhone phone)
+    {
+        // 与正常投递路径互斥：两者都调 DeliverFilesAsync，并发会把同一批文件粘贴两次。
+        // ⚠️ 顺序很关键：**先取数据、后拿锁**（2026-11-28 修）。
+        // 此前是先拿锁再发网络请求，一旦手机不回响应，锁会被占住整个 HTTP 超时，
+        // 正常投递路径的 WaitAsync(0) 全部落空 —— 用户表现为「+号图片不进电脑输入框」。
+        IReadOnlyList<RemoteClip> pending;
+        try
+        {
+            pending = await _phone.GetUndeliveredDeliveriesAsync(phone);
+            // 请求成功即清零退避（哪怕没有待投递帧）
+            _replayFailures = 0;
+            _replayNotBeforeUtc = DateTime.MinValue;
+        }
+        catch (Exception ex)
+        {
+            NoteReplayFailure(ex);
+            return;
+        }
+        if (pending.Count == 0)
+        {
+            return;
+        }
+
+        if (!await _deliverGate.WaitAsync(0))
+        {
+            return; // 正常路径正在投递，下个 tick 再看
+        }
+        try
+        {
+            foreach (var clip in pending)
+            {
+                if (_deliveredClipIds.Contains(clip.Id))
+                {
+                    // 正常路径已投过：只需补一个 ack，避免手机端永远显示未送达
+                    await _phone.AckClipAsync(phone, clip.Id);
+                    continue;
+                }
+                // 复用正常投递路径：只投这一次下发的文件名，不做「最近文件」兜底，
+                // 因为补偿重放必须精确，否则会把无关的历史文件粘进输入框。
+                await DeliverFilesAsync(phone, clip.FileNames);
+                _deliveredClipIds.Add(clip.Id);
+                _lastClipId = Math.Max(_lastClipId, clip.Id);
+                // 逐帧 ack：只 ack 最后一帧会让前面的帧在手机端仍是未送达，
+                // 托盘重启后（_deliveredClipIds 清空）会把它们再投一遍。
+                await _phone.AckClipAsync(phone, clip.Id);
+                Log($"补偿重放投递 id={clip.Id} 文件数={clip.FileNames.Length} 完成");
+            }
+        }
+        catch (Exception ex)
+        {
+            NoteReplayFailure(ex);
+        }
+        finally
+        {
+            _deliverGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// 中继推送来的文字/实时帧 → 立即注入（方案 A，2026-11-28）。
+    ///
+    /// 这条路径**完全不访问手机 HTTP**，所以手机被系统冻结时照样能工作——
+    /// 这正是「边打边传失效」的根治点。文件投递除外：它需要从手机下载文件，
+    /// 仍交给轮询路径（推送到达后会在去重集合里登记，轮询只补 ack 不重复注入）。
+    /// </summary>
+    private void ApplyRelayClip(RelayClip c)
+    {
+        if (IsClipApplied(c.Id))
+        {
+            return; // 已处理过（轮询先到），直接忽略
+        }
+        // 文件投递（手机「+」选的图片/文件，2026-11-28 修复）：
+        // **必须在这里立刻下载投递**，不能交给轮询——此前是「先登记已处理再 return」，
+        // 轮询路径看到 id 已登记就只补 ack 不投递，等于文件帧永远投不出去
+        // （用户现象：文字边打边传正常，但 +号选的文件电脑端永远收不到）。
+        if (c.FileDeliver)
+        {
+            _ = DeliverRelayFilesAsync(c);
+            return;
+        }
+        if (!TextInjector.IsSupported || !_settings.IsClipInjectMode)
+        {
+            MarkClipApplied(c.Id); // 仅剪贴板模式：不在焦点输入框注入，登记以免轮询重复处理
+            return;
+        }
+        if (!MarkClipApplied(c.Id))
+        {
+            return;
+        }
+        var target = TextInjector.DescribeForegroundWindow();
+        Log($"[推送帧] id={c.Id} realtime={c.Realtime} enter={c.Enter} len={c.Text.Length} target=[{target}]");
+        try
+        {
+            if (_settings.RealtimeSync && !c.Enter)
+            {
+                ApplyRealtimeDiff(c.Text, target);
+                return;
+            }
+            var typed = TextInjector.TypeText(c.Text);
+            var entered = !c.Enter || TextInjector.PressEnter();
+            Log($"[推送帧] 键入 typed={typed} entered={entered} target=[{target}]");
+        }
+        catch (Exception ex)
+        {
+            Log($"[推送帧] 注入异常：{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 中继推送来的「文件投递」帧：立刻从手机发件箱下载并粘贴到焦点输入框。
+    ///
+    /// 为什么放在推送路径而不复用轮询：手机「+」选完文件点发送时，手机一定在前台
+    /// （HTTP 可用），此时推送帧一到就下载最可靠；等轮询则可能碰上手机被系统冻结，
+    /// 一卡就是几十秒甚至永久收不到。文件本身仍走手机 HTTP 下载（推送帧只带文件名）。
+    /// </summary>
+    private async Task DeliverRelayFilesAsync(RelayClip c)
+    {
+        if (!MarkClipApplied(c.Id))
+        {
+            return;
+        }
+        if (!FileInjector.IsSupported)
+        {
+            Log("[推送帧] 本机不支持文件粘贴，仅下载到下载目录");
+        }
+        var phone = ResolvePhone();
+        if (phone is null)
+        {
+            // 手机此刻没被发现：交回轮询路径（撤销登记，让它有机会接手）
+            UnmarkClipApplied(c.Id);
+            Log($"[推送帧] 文件投递暂缓（未发现手机）id={c.Id} names={c.FileNames.Length}");
+            return;
+        }
+        // 与轮询路径互斥：同一批文件不能被粘贴两次
+        if (!await _deliverGate.WaitAsync(TimeSpan.FromSeconds(8)))
+        {
+            UnmarkClipApplied(c.Id);
+            Log($"[推送帧] 投递锁忙，交回轮询 id={c.Id}");
+            return;
+        }
+        try
+        {
+            Log($"[推送帧] 开始投递文件 id={c.Id} count={c.FileNames.Length} names=[{string.Join(",", c.FileNames)}]");
+            await DeliverFilesAsync(phone, c.FileNames);
+            await _phone.AckClipAsync(phone, c.Id);
+            Log($"[推送帧] 文件投递完成 id={c.Id}");
+        }
+        catch (Exception ex)
+        {
+            Log($"[推送帧] 文件投递失败 id={c.Id}：{ex.GetType().Name}: {ex.Message}");
+            // 失败不撤销登记：避免轮询立即重试造成同一文件反复粘贴，
+            // 用户可在「接收文件」页或下载目录确认，必要时重新发送。
+        }
+        finally
+        {
+            _deliverGate.Release();
+        }
+    }
+
+    /// <summary>登记已注入的帧 id；已存在返回 false（= 本次应跳过注入）</summary>
+    private bool MarkClipApplied(long id)
+    {
+        lock (_appliedClipLock)
+        {
+            if (!_appliedClipIds.Add(id))
+            {
+                return false;
+            }
+            _appliedClipOrder.Enqueue(id);
+            while (_appliedClipOrder.Count > AppliedClipCapacity)
+            {
+                _appliedClipIds.Remove(_appliedClipOrder.Dequeue());
+            }
+            return true;
+        }
+    }
+
+    /// <summary>该帧是否已处理（推送与轮询两路并发查询，需加锁）</summary>
+    private bool IsClipApplied(long id)
+    {
+        lock (_appliedClipLock)
+        {
+            return _appliedClipIds.Contains(id);
+        }
+    }
+
+    /// <summary>撤销登记（文件投递失败/暂缓时交回轮询路径接手）</summary>
+    private void UnmarkClipApplied(long id)
+    {
+        lock (_appliedClipLock)
+        {
+            _appliedClipIds.Remove(id);
+        }
+    }
+
+    /// <summary>
+    /// 补偿重放失败：静默 + 指数退避（1,2,4,8,16,32 秒上限），成功一次即清零。
+    /// 2026-11-26 实测：换网瞬间每 0.5 秒重试一次，日志被同一个错误刷屏几千行，
+    /// 白白占 CPU 与磁盘。投递帧在手机端队列里不会丢，晚几秒重试完全没影响。
+    /// </summary>
+    private void NoteReplayFailure(Exception ex)
+    {
+        _replayFailures++;
+        var delaySec = Math.Min(32, 1 << Math.Min(_replayFailures, 5));
+        _replayNotBeforeUtc = DateTime.UtcNow.AddSeconds(delaySec);
+        // 只在第 1 次与每 10 次时记日志，避免刷屏
+        if (_replayFailures == 1 || _replayFailures % 10 == 0)
+        {
+            Log($"补偿重放失败（第 {_replayFailures} 次，{delaySec} 秒后重试）：{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
     /// 实时同步的差分注入：把「手机当前完整文本」与「电脑已注入文本」比较，
     /// 只补发差异 —— 变短则连发退格删掉多出的字符，变长则键入新增部分。
     ///
@@ -656,6 +1207,9 @@ public sealed class TrayContext : ApplicationContext
     {
         if (text == _lastTypedText)
         {
+            // 文本没变就不键入（幂等）。但必须留痕：否则「队列已空、屏幕无字」时
+            // 完全看不出是走了这里（2026-11-28 排查时踩到）。
+            Log($"[差分跳过] 文本未变 len={text.Length} target=[{target}]");
             return;
         }
         // 找出公共前缀长度：这部分电脑上已经有了，不需要动
@@ -667,18 +1221,24 @@ public sealed class TrayContext : ApplicationContext
         }
         // 需要删掉电脑上多出来的字符数（手机端变短或中间回改时产生）
         var toDelete = _lastTypedText.Length - prefix;
+        var delOk = true;
         if (toDelete > 0)
         {
-            TextInjector.PressBackspace(toDelete);
+            delOk = TextInjector.PressBackspace(toDelete);
         }
         // 需要补键入的新增部分
         var toAppend = text.Substring(prefix);
+        var typedOk = true;
         if (toAppend.Length > 0)
         {
-            TextInjector.TypeText(toAppend);
+            typedOk = TextInjector.TypeText(toAppend);
         }
         _lastTypedText = text;
-        Log($"实时同步 差分 prefix={prefix} del={toDelete} add={toAppend.Length} target=[{target}]");
+        // 必须记录注入结果：SendInput 会「返回成功但目标应用静默忽略」
+        //（典型：目标窗口以管理员权限运行被 UIPI 拦；或没有输入框获得焦点）。
+        // 不记这个标志的话，「差分算对了但字没进去」完全看不出来（2026-11-28 踩到）。
+        Log($"实时同步 差分 prefix={prefix} del={toDelete} add={toAppend.Length}"
+            + $" delOk={delOk} typedOk={typedOk} target=[{target}]");
     }
 
     /// <summary>
@@ -695,7 +1255,7 @@ public sealed class TrayContext : ApplicationContext
         {
             return;
         }
-        var phone = _discovery.Current;
+        var phone = ResolvePhone();
         if (phone is null)
         {
             return;
@@ -712,28 +1272,46 @@ public sealed class TrayContext : ApplicationContext
             {
                 return;
             }
-            // 位移优先执行：先把光标移到位，再处理点击，避免「点在移动前的位置」
-            if (cmd.Dx != 0 || cmd.Dy != 0)
-            {
-                TextInjector.MoveMouse(cmd.Dx, cmd.Dy);
-            }
-            for (var i = 0; i < cmd.Clicks; i++)
-            {
-                TextInjector.LeftClick();
-            }
-            // 同步激活状态：手机端退出触控板时这里收到 false，恢复轮询节奏
-            if (cmd.Active != _mouseActive)
-            {
-                SetMouseActive(cmd.Active);
-            }
+            ExecuteMouseCommand(cmd);
         }
         catch
         {
-            // 拉取失败静默：手机可能刚切后台，下个 tick 重试
+            // 拉取失败静默：手机可能刚切后台，下个 tick 重试。
+            // 兜底地址失败时验证（15 秒节流），ping 通则继续用，不通才丢弃。
+            await VerifyLastKnownAsync(phone, "触控板轮询");
         }
         finally
         {
             _mousePolling = false;
+        }
+    }
+
+    /// <summary>
+    /// 执行一条触控板指令（LAN 轮询与跨网中继两条通道共用）：
+    /// 位移优先执行（先把光标移到位再点击，避免「点在移动前的位置」），
+    /// 随后处理点击，最后同步激活状态切换轮询节奏。
+    /// </summary>
+    private void ExecuteMouseCommand(RemoteMouse cmd)
+    {
+        var channel = (_relay?.IsConnected == true && _discovery.Current is null) ? "中继" : "局域网";
+        var moved = true;
+        var clicked = true;
+        if (cmd.Dx != 0 || cmd.Dy != 0)
+        {
+            moved = TextInjector.MoveMouse(cmd.Dx, cmd.Dy);
+        }
+        for (var i = 0; i < cmd.Clicks; i++)
+        {
+            clicked = TextInjector.LeftClick() && clicked;
+        }
+        // 记录注入结果：SendInput 返回 false 说明被系统拒绝（UIPI/权限/桌面隔离），
+        // 返回 true 但光标不动则是 DPI 虚拟化或指针设置问题——两种情况处置完全不同。
+        Log($"鼠标指令 kind={cmd.Kind} dx={cmd.Dx} dy={cmd.Dy} clicks={cmd.Clicks} active={cmd.Active} 通道={channel} MoveOk={moved} ClickOk={clicked} 光标={TextInjector.QueryCursorForLog()}" +
+            (moved ? string.Empty : $" 错误={TextInjector.LastMouseError}"));
+        // 同步激活状态：手机端退出触控板时这里收到 false，恢复轮询节奏
+        if (cmd.Active != _mouseActive)
+        {
+            SetMouseActive(cmd.Active);
         }
     }
 
@@ -795,7 +1373,7 @@ public sealed class TrayContext : ApplicationContext
         try
         {
             var id = EnsureQrId();
-            var pageUrl = "https://share.ailinkfree.com/s/?id=" + Uri.EscapeDataString(id);
+            var pageUrl = SiteBase + "/s/?id=" + Uri.EscapeDataString(id);
             using var generator = new QRCodeGenerator();
             using var qrData = generator.CreateQrCode(pageUrl, QRCodeGenerator.ECCLevel.Q);
             var png = new PngByteQRCode(qrData);
@@ -819,7 +1397,7 @@ public sealed class TrayContext : ApplicationContext
     {
         try
         {
-            var pageUrl = "https://share.ailinkfree.com/t/?from=sticker";
+            var pageUrl = SiteBase + "/t/?from=sticker";
             using var generator = new QRCodeGenerator();
             using var qrData = generator.CreateQrCode(pageUrl, QRCodeGenerator.ECCLevel.Q);
             var png = new PngByteQRCode(qrData);
@@ -857,6 +1435,57 @@ public sealed class TrayContext : ApplicationContext
         return _settings.PcQrId;
     }
 
+    /// <summary>
+    /// 启动跨网鼠标中继（方案 A）。房间号 = 本机 PcQrId：
+    /// 手机扫「显示/打印扫码贴纸」的码后入同一房间，异地也能收触控板指令。
+    /// 回调封送到 UI 线程执行（TextInjector/_ticker 都不是线程安全的）。
+    /// </summary>
+    private void StartRelay()
+    {
+        try
+        {
+            var room = EnsureQrId();
+            // 中继地址来自 settings.json（默认值见 AppSettings.RelayUrl，权威源 relay-config.json）
+            _relay = new MouseRelayClient(room, _settings.RelayUrl, cmd =>
+            {
+                RunOnUi(() =>
+                {
+                    if (!_exiting)
+                    {
+                        ExecuteMouseCommand(cmd);
+                    }
+                });
+            }, Log);
+            // OnConnected / OnPhoneOnline 都用 ForcePref：这两个时机都是「新对端刚接入、
+            // 还不知道当前通道偏好」，必须无条件发一次，不能被去重逻辑跳过。
+            _relay.OnConnected = () => _relay?.ForcePref(_discovery.Current is not null);
+            _relay.OnPhoneOnline = () => _relay?.ForcePref(_discovery.Current is not null);
+            // 文字推送帧（方案 A）：收到即注入，不依赖能否访问手机 HTTP。
+            // 注入的目标是「当时的前台窗口」，必须在 UI 线程上做（SendInput 与窗口焦点
+            // 都属 UI 线程语义）；这里用同步 RunOnUi 保证顺序，避免连续帧乱序。
+            _relay.OnClip = clip =>
+            {
+                RunOnUi(() =>
+                {
+                    if (!_exiting)
+                    {
+                        ApplyRelayClip(clip);
+                    }
+                });
+            };
+            _relay.Start();
+            Log($"跨网中继已启动 room={room} url={_settings.RelayUrl}");
+        }
+        catch (Exception ex)
+        {
+            // 中继失败不影响 LAN 主链路：触控板同网照常可用
+            Log($"跨网中继启动失败：{ex.Message}");
+        }
+    }
+
+    /// <summary>上次云端会合 URL（避免手机续期会合时反复打开浏览器）</summary>
+    private string? _lastQrUrl;
+
     /// <summary>托盘 ticker 里顺带检查一次扫码会合（不额外新增定时器）</summary>
     private async Task CheckQrOfferAsync()
     {
@@ -870,8 +1499,40 @@ public sealed class TrayContext : ApplicationContext
             var url = await _qrClient.TakeAsync(_settings.PcQrId);
             if (!string.IsNullOrWhiteSpace(url))
             {
-                OpenUrl(url);
-                Notify("扫码连接", "已打开手机的局域网地址");
+                // 云端会合提供手机局域网地址（含 token）——不依赖组播/mDNS，
+                // 是发现手机的第三条通道（2026-11-24 根因修复：组播被 AP 丢弃、
+                // 广播被鸿蒙拒绝、mDNS 被 5353 占用，三条通道全废导致托盘永远发现不到手机）。
+                // 解析 URL 记入兜底，让轮询直接用它。
+                if (Uri.TryCreate(url, UriKind.Absolute, out var uri))
+                {
+                    var token = string.Empty;
+                    var q = uri.Query;
+                    if (!string.IsNullOrEmpty(q))
+                    {
+                        foreach (var pair in q.TrimStart('?').Split('&'))
+                        {
+                            var kv = pair.Split('=', 2);
+                            if (kv.Length == 2 && kv[0] == "t")
+                            {
+                                token = Uri.UnescapeDataString(kv[1]);
+                                break;
+                            }
+                        }
+                    }
+                    if (token.Length > 0 && uri.Port > 0)
+                    {
+                        var phone = new DiscoveredPhone(uri.Host, uri.Port, token, url);
+                        RememberPhone(phone);
+                        Log($"云端会合发现手机 {phone.Display}（已记入兜底）");
+                    }
+                }
+                // 只在 URL 变化时打开浏览器，避免手机每 60 秒续期会合时反复弹页
+                if (_lastQrUrl != url)
+                {
+                    _lastQrUrl = url;
+                    OpenUrl(url);
+                    Notify("扫码连接", "已打开手机的局域网地址");
+                }
             }
         }
         catch
@@ -931,8 +1592,12 @@ public sealed class TrayContext : ApplicationContext
                     RedirectStandardOutput = true,
                     RedirectStandardError = true
                 };
-                // /tr 里嵌了带空格的路径，schtasks 要求把内层引号转义成 \"
-                var command = StartupCommand().Replace("\"", "\\\"");
+                // 注意：这里**不要**手动把内层引号转义成 \"。
+                // ArgumentList 会按 Windows 命令行规则自动加引号与转义；
+                // 再手动转义一次，schtasks 落库的 Execute 字段就会变成字面 \"D:\...\"
+                // 这种带反斜杠的非法路径，任务能建成功但一执行就失败
+                //（2026-11-16 实测：Get-ScheduledTask 的 Execute 含 \" 且 Test-Path 为 False）。
+                var command = StartupCommand();
                 psi.ArgumentList.Add("/create");
                 psi.ArgumentList.Add("/tn");
                 psi.ArgumentList.Add(StartupTaskName);
@@ -1023,6 +1688,44 @@ public sealed class TrayContext : ApplicationContext
         else
         {
             Notify("贴传", _startupItem.Checked ? "已设置为登录后自动启动" : "已取消登录自动启动");
+        }
+    }
+
+    /// <summary>
+    /// 勾选/取消「资源管理器右键菜单（发送到手机）」。
+    /// 装的是 HKCU 用户级注册表项，不需要管理员；卸载精确删除自己写的整棵子键。
+    /// </summary>
+    private void ToggleShellIntegration()
+    {
+        var installed = ShellIntegration.IsInstalled();
+        if (installed)
+        {
+            var off = ShellIntegration.Uninstall();
+            if (off.Ok)
+            {
+                Log("已卸载资源管理器右键菜单");
+                _shellItem.Checked = false;
+                Notify("贴传", "已移除右键「发送到手机」");
+            }
+            else
+            {
+                Log($"卸载右键菜单失败：{off.Message}");
+                Notify("移除失败", off.Message);
+            }
+            return;
+        }
+
+        var on = ShellIntegration.Install();
+        if (on.Ok)
+        {
+            Log("已安装资源管理器右键菜单");
+            _shellItem.Checked = true;
+            Notify("贴传", "已添加右键「发送到手机」，右键任意文件即可使用");
+        }
+        else
+        {
+            Log($"安装右键菜单失败：{on.Message}");
+            Notify("安装失败", on.Message);
         }
     }
 
@@ -1185,6 +1888,159 @@ public sealed class TrayContext : ApplicationContext
         }
     }
 
+    /// <summary>
+    /// 托盘菜单「发送文件到手机…」：弹文件选择框，选中后走与右键菜单完全相同的上传路径。
+    ///
+    /// 与右键菜单共用 <see cref="SendFilesToPhoneAsync"/>，不重复实现上传逻辑（AGENTS §9）。
+    /// 这是 Windows 11 上的「可靠入口」——不依赖资源管理器的「显示更多选项」。
+    /// </summary>
+    private async Task SendFilesPickedAsync()
+    {
+        try
+        {
+            using var dialog = new OpenFileDialog
+            {
+                Title = "选择要发送到手机的文件",
+                Multiselect = true,
+                CheckFileExists = true,
+                Filter = "所有文件|*.*"
+            };
+            if (dialog.ShowDialog() != DialogResult.OK)
+            {
+                return;
+            }
+            var picked = dialog.FileNames;
+            if (picked.Length == 0)
+            {
+                return;
+            }
+            Log($"托盘选文件发送：{picked.Length} 个");
+            await SendFilesToPhoneAsync(picked);
+        }
+        catch (Exception ex)
+        {
+            Log($"托盘发送文件失败：{ex.GetType().Name}: {ex.Message}");
+            Notify("发送失败", ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 右键「发送到手机」：启动命名管道监听（2026-11-26）。
+    /// 外部信使进程把路径投递进来后，切到线程池执行上传（不阻塞 UI 线程）。
+    /// </summary>
+    private void StartSendListener()
+    {
+        try
+        {
+            IpcBridge.StartServer(paths =>
+            {
+                // 回调在后台线程，用同步上下文切回 UI 线程做气泡提示；
+                // 上传本身是 IO 密集，留在后台线程跑即可。
+                _ = Task.Run(() => SendFilesToPhoneAsync(paths));
+            }, _sendCts.Token);
+            Log("右键发送通道已就绪（--send 可用）");
+        }
+        catch (Exception ex)
+        {
+            Log($"启动右键发送通道失败：{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 把本地文件上传到手机（右键「发送到手机」的核心逻辑，2026-11-26）。
+    ///
+    /// 复用现有能力，不新增手机端接口：
+    ///   · 发现结果 ← ResolvePhone()（与文字/文件接收同一条通道）
+    ///   · 上传契约 ← PhoneClient.UploadAsync()（照搬网页版 /dav/ PUT 分片）
+    ///
+    /// 手机不在线时**不清空、不重试到死**：右键是一次性交互，
+    /// 直接气泡告知「请确认手机在同一 Wi-Fi」比静默重试更有用。
+    /// </summary>
+    private async Task SendFilesToPhoneAsync(string[] paths)
+    {
+        if (paths.Length == 0)
+        {
+            return;
+        }
+        var phone = ResolvePhone();
+        if (phone is null)
+        {
+            // 主动探测一次：右键场景常常是「刚换网、还没等到下一轮 tick」
+            try
+            {
+                await _discovery.ProbeHttpAsync();
+            }
+            catch
+            {
+                // 探测失败不影响下面的统一提示
+            }
+            phone = ResolvePhone();
+        }
+        if (phone is null)
+        {
+            Log($"右键发送失败：未发现手机（{paths.Length} 个文件）");
+            UiNotify("发送失败", "未发现手机，请确认手机贴传已打开且与本机在同一 Wi-Fi");
+            return;
+        }
+
+        var ok = 0;
+        var failedNames = new List<string>();
+        foreach (var path in paths)
+        {
+            var name = Path.GetFileName(path);
+            try
+            {
+                Log($"右键发送开始：{name} -> {phone.Display}");
+                await _phone.UploadAsync(phone, path);
+                ok++;
+                Log($"右键发送完成：{name}");
+            }
+            catch (Exception ex)
+            {
+                failedNames.Add(name);
+                Log($"右键发送失败：{name} — {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+
+        if (failedNames.Count == 0)
+        {
+            UiNotify("已发送到手机", ok == 1
+                ? $"「{Path.GetFileName(paths[0])}」已发送，在手机贴传「接收文件」里查看"
+                : $"{ok} 个文件已发送，在手机贴传「接收文件」里查看");
+        }
+        else if (ok == 0)
+        {
+            UiNotify("发送失败", $"{failedNames.Count} 个文件未送达，请检查手机连接后重试");
+        }
+        else
+        {
+            UiNotify("部分发送成功", $"成功 {ok} 个，失败 {failedNames.Count} 个");
+        }
+    }
+
+    /// <summary>
+    /// 从后台线程安全弹托盘气泡（切回 WinForms 同步上下文）。
+    /// 直接在工作线程调 _icon.ShowBalloonTip 会抛跨线程访问异常。
+    /// </summary>
+    private void UiNotify(string title, string text)
+    {
+        try
+        {
+            var ctx = SynchronizationContext.Current;
+            if (ctx is null)
+            {
+                // 没有 UI 上下文（例如自检模式）：退化为日志，不抛异常
+                Log($"通知：{title} — {text}");
+                return;
+            }
+            ctx.Post(_ => Notify(title, text), null);
+        }
+        catch (Exception ex)
+        {
+            Log($"弹出通知失败：{ex.GetType().Name}");
+        }
+    }
+
     private void Notify(string title, string text)
     {
         try
@@ -1228,12 +2084,40 @@ public sealed class TrayContext : ApplicationContext
             return;
         }
         _exiting = true;
+        // 先写「主动退出」标记，再真正退出：看门狗进程据此区分
+        //「用户点了退出」与「托盘崩溃/被杀」——前者不该被拉起，后者必须拉起。
+        // 用 try 包住并失败不阻断退出：标记写不出来时宁可让看门狗多拉一次，
+        // 也比把用户主动退出变成「关不掉的进程」要好。
+        try
+        {
+            File.WriteAllText(WatchdogIntentPath(), DateTimeOffset.Now.ToString("O"));
+        }
+        catch
+        {
+            // 标记写入失败不阻断退出
+        }
         _ticker.Stop();
         _discovery.Changed -= OnPhoneChanged;
+        try
+        {
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
+        }
+        catch
+        {
+            // 已注销或从未注册成功，忽略
+        }
         _discovery.Dispose();
+        _relay?.Dispose();
         _phone.Dispose();
         _icon.Visible = false;
         _icon.Dispose();
         ExitThread();
     }
+
+    /// <summary>
+    /// 「用户主动退出」意图标记的路径。看门狗启动托盘前会检查并删除它；
+    /// 托盘正常退出时写入它，崩溃时不会写——看门狗据此决定是否拉起。
+    /// </summary>
+    internal static string WatchdogIntentPath() =>
+        Path.Combine(AppSettings.DataDirectory(), "quit-intent.marker");
 }

@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    贴传 · Windows 11 新版右键菜单扩展（IExplorerCommand 的进程内 COM 组件）。
+
+    为什么必须有这个项目（2026-11-27）：
+    Windows 11 的**新版紧凑右键菜单只认「已打包应用」声明的 IExplorerCommand**；
+    传统注册表动词（HKCU\Software\Classes\*\shell）一律被收进「显示更多选项」，
+    这是系统设计，没有任何注册表开关能改。要让「用贴传发送到手机」直接出现在主菜单，
+    只能走「MSIX 稀疏包 + 进程内 COM」这条官方路径。
+
+    为什么用 .NET ComHost：本机没有 C++ 工具链，而 <EnableComHosting> 会把 .NET 程序集
+    包装成标准进程内 COM 服务器（生成 PengchuanShellExt.comhost.dll），
+    无需手写原生 DLL 即可被资源管理器加载。
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <AssemblyName>PengchuanShellExt</AssemblyName>
+    <RootNamespace>PengchuanShellExt</RootNamespace>
+    <!-- 关键：生成 .comhost.dll（进程内 COM 服务器宿主） -->
+    <EnableComHosting>true</EnableComHosting>
+    <!-- 资源管理器是 64 位，必须以 x64 构建否则加载失败 -->
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <!-- COM 组件不需要 WinForms / 图形依赖，保持精简 -->
+    <UseWindowsForms>false</UseWindowsForms>
+    <UseWPF>false</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- 进程内 COM 宿主在桌面版 .NET 下需要显式保留 COM 可见性 -->
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+  </PropertyGroup>
+
+</Project>

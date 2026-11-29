@@ -23,7 +23,10 @@ internal static class TextInjector
     private const uint KEYEVENTF_UNICODE = 0x0004;
 
     // 鼠标事件标志（功能2：手机端触控板驱动电脑光标）
+    // MOUSEEVENTF_MOVE 仅与 ABSOLUTE 组合使用（归一化绝对定位兜底）；
+    // 绝不单独用相对位移——它受指针加速曲线放大，实测 dx=10 会跳 480 像素。
     private const uint MOUSEEVENTF_MOVE = 0x0001;
+    private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
     private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     private const uint MOUSEEVENTF_LEFTUP = 0x0004;
     private const uint MOUSEEVENTF_WHEEL = 0x0800;
@@ -88,6 +91,34 @@ internal static class TextInjector
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    /// <summary>读取当前光标位置（与 SetCursorPos 同一坐标系，见 MoveMouse 注释）</summary>
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetCursorPos(out POINT lpPoint);
+
+    /// <summary>设置光标绝对位置：绕过鼠标加速曲线，位移严格等于像素</summary>
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SetCursorPos(int x, int y);
+
+    /// <summary>
+    /// 临时切换调用线程的 DPI 感知上下文，返回原值（用完必须还原）。
+    /// 注入必须在 unaware 上下文里做，原因见 MoveMouse 注释。
+    /// </summary>
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
+
+    /// <summary>DPI_AWARENESS_CONTEXT_UNAWARE = -1：与 Windows 输入系统同一坐标空间</summary>
+    private static readonly IntPtr DPI_AWARENESS_CONTEXT_UNAWARE = new(-1);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int nIndex);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT
+    {
+        public int X;
+        public int Y;
+    }
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
@@ -273,9 +304,15 @@ internal static class TextInjector
     /// <summary>
     /// 相对移动光标：dx/dy 为像素增量，与笔记本触控板语义一致。
     ///
-    /// 为什么用相对位移而不是绝对定位：手机触控板面积与电脑屏幕分辨率没有对应关系，
-    /// 绝对定位需要先知道屏幕尺寸（多显示器更复杂），且手机屏比例与电脑屏比例不一致会变形。
-    /// 相对位移对任何分辨率/多屏/缩放天然兼容。
+    /// **必须用绝对定位（GetCursorPos + SetCursorPos），不能用 MOUSEEVENTF_MOVE 相对位移。**
+    /// 原因（真机实测 2026-11-16）：MOUSEEVENTF_MOVE 的 dx/dy 是「鼠标设备单位」，
+    /// 会被 Windows 的指针速度设置与加速曲线（MouseSpeed / MouseThreshold1/2）二次放大——
+    /// 实测发 dx=10 时光标实际跳了 480 像素（约 48 倍），一连串指令立刻把光标甩到屏幕边缘
+    /// 并卡死在那里，用户体感就是「触控板完全失效」。
+    /// 绝对定位绕过加速曲线，位移严格等于像素增量，且被屏幕边界正确裁剪。
+    ///
+    /// 坐标系一致性：GetCursorPos 与 SetCursorPos 在同一进程内使用同一套坐标
+    ///（随进程 DPI 感知模式而定），所以「读当前位置 + 加增量 + 写回」不会跨 DPI 比例错位。
     /// </summary>
     internal static bool MoveMouse(int dx, int dy)
     {
@@ -283,7 +320,82 @@ internal static class TextInjector
         {
             return true;
         }
-        return Send(MouseEvent(dx, dy, MOUSEEVENTF_MOVE, 0));
+        // 必须在 DPI-unaware 上下文里完成「读位置→算目标→注入→读回校验」整段。
+        //
+        // 为什么在这里做而不是只靠进程级设置（真机实测，2026-11-16）：
+        //  · 本程序以 `dotnet PengchuanTray.dll` 启动时，app.manifest 属于 dotnet.exe
+        //    宿主，清单里的 dpiAwareness=unaware 完全不生效；
+        //  · ApplicationConfiguration.Initialize() 内部会按项目默认把 DPI 设成
+        //    PerMonitorV2，于是 GetSystemMetrics 报物理尺寸 1920x1200、
+        //    SetCursorPos 却按逻辑坐标解释 → 返回 False、光标纹丝不动；
+        //  · 中继回调跑在后台线程，进程启动时对主线程做的设置管不到它。
+        // 因此每个线程在真正注入前自己钉一次上下文，最稳。
+        var prev = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+        try
+        {
+            return MoveMouseInUnawareContext(dx, dy);
+        }
+        finally
+        {
+            if (prev != IntPtr.Zero)
+            {
+                SetThreadDpiAwarenessContext(prev);
+            }
+        }
+    }
+
+    private static bool MoveMouseInUnawareContext(int dx, int dy)
+    {
+        if (!GetCursorPos(out var p))
+        {
+            LastMouseError = $"GetCursorPos 失败 err={Marshal.GetLastWin32Error()}";
+            return false;
+        }
+
+        var width = GetSystemMetrics(0);
+        var height = GetSystemMetrics(1);
+        var targetX = Math.Clamp(p.X + dx, 0, Math.Max(0, width - 1));
+        var targetY = Math.Clamp(p.Y + dy, 0, Math.Max(0, height - 1));
+
+        // 主路径：绝对定位（绕过加速曲线，位移严格等于像素）
+        var setOk = SetCursorPos(targetX, targetY);
+        GetCursorPos(out var afterSet);
+        if (Math.Abs(afterSet.X - targetX) <= 2 && Math.Abs(afterSet.Y - targetY) <= 2)
+        {
+            return true;
+        }
+
+        // 兜底：SendInput 归一化绝对定位（走输入队列，与真实鼠标同一通路）
+        var nx = (int)(targetX * 65535.0 / Math.Max(1, width - 1));
+        var ny = (int)(targetY * 65535.0 / Math.Max(1, height - 1));
+        var inputOk = Send(MouseEvent(nx, ny, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0));
+        GetCursorPos(out var afterInput);
+        if (Math.Abs(afterInput.X - targetX) <= 2 && Math.Abs(afterInput.Y - targetY) <= 2)
+        {
+            return true;
+        }
+
+        LastMouseError = $"移动失败 SetCursorPos={setOk} SendInput={inputOk} " +
+                         $"目标=({targetX},{targetY}) 读回=({afterSet.X},{afterSet.Y})/({afterInput.X},{afterInput.Y}) " +
+                         $"起点=({p.X},{p.Y}) 屏幕={width}x{height} err={Marshal.GetLastWin32Error()}";
+        return false;
+    }
+
+
+
+
+    /// <summary>上一次鼠标注入失败的原因（供托盘落日志排查）</summary>
+    internal static string LastMouseError = string.Empty;
+
+    /// <summary>
+    /// 读当前光标位置（供日志用）。刻意不用 WinForms 的 Cursor.Position：
+    /// 本进程是 PerMonitorV2，WinForms 会按窗口 DPI 二次换算，而 Win32 GetCursorPos
+    /// 返回的是物理像素——两者混用会得到互相矛盾的坐标（实测日志里读出 1560,648
+    /// 而真实位置是 800,500），排查时极具误导性。
+    /// </summary>
+    internal static string QueryCursorForLog()
+    {
+        return GetCursorPos(out var p) ? $"{p.X},{p.Y}" : "读取失败";
     }
 
     /// <summary>在光标当前位置单击左键（手机端双击触控板按钮触发）</summary>

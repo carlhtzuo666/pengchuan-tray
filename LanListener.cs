@@ -17,10 +17,15 @@ namespace PengchuanTray;
 /// </summary>
 public sealed class LanListener : IDisposable
 {
-    /// <summary>组播地址：239.255.73.83，与手机端 LanAnnouncer 保持一致</summary>
+    /// <summary>
+    /// 组播地址：239.255.73.83，与手机端 LanAnnouncer.ets 的 MULTICAST_ADDRESS 必须一致。
+    /// 跨端权威对照表见 D:\tools\harness-personal\pengchuan-relay\README.md「局域网发现协议」。
+    /// </summary>
     private static readonly IPAddress MulticastAddress = IPAddress.Parse("239.255.73.83");
 
-    /// <summary>端口：53318，非特权端口</summary>
+    /// <summary>
+    /// 端口：53318，与手机端 LanAnnouncer.ets 的 MULTICAST_PORT 必须一致（同上 README 权威表）
+    /// </summary>
     private const int MulticastPort = 53318;
 
     private readonly object _gate = new();
@@ -35,6 +40,21 @@ public sealed class LanListener : IDisposable
 
     /// <summary>是否已成功加入组播组</summary>
     public bool IsRunning { get; private set; }
+
+    /// <summary>
+    /// 最后一次收到组播包的时间（UTC）；<c>DateTime.MinValue</c> 表示从未收到。
+    /// 用于判断「组成员关系是否已失效」：Windows 在 Wi-Fi 重连/多网卡切换后
+    /// 会静默丢掉 multicast membership，此时 socket 仍开着、循环也没异常，
+    /// 但一个包都收不到——表现为「托盘跑几小时后突然发现不到手机」。
+    /// </summary>
+    public DateTime LastReceiveUtc { get; private set; } = DateTime.MinValue;
+
+    /// <summary>重建监听（组成员关系失效后自愈；由调用方在判定过期时触发）</summary>
+    public void Restart()
+    {
+        Dispose();
+        Start();
+    }
 
     public void Start()
     {
@@ -118,6 +138,7 @@ public sealed class LanListener : IDisposable
                 var announcement = LanAnnouncement.TryParse(text, result.RemoteEndPoint.Address.ToString());
                 if (announcement is not null)
                 {
+                    LastReceiveUtc = DateTime.UtcNow;
                     Announced?.Invoke(announcement);
                 }
             }

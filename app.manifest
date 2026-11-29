@@ -3,15 +3,23 @@
   <assemblyIdentity version="1.0.0.0" name="PengchuanTray.app" />
 
   <!--
-    显式声明「以当前用户权限运行，永不请求提权」。
-    缺失这段 trustInfo 时，ShellExecute（资源管理器双击）路径在某些 Windows 版本
-    与 EDR 环境下会出现「操作被用户取消」(Win32 1223) 的假提权拦截，
-    表现为双击没反应、只有命令行能启动。写成 asInvoker 后双击恢复正常。
+    requestedExecutionLevel 说明（2026-11-16 修订）：
+
+    托盘要往「当前前台窗口」注入键鼠输入，而 Windows 的 UIPI 规则是
+    「低完整性进程不能把输入注入到高完整性窗口」。当用户以管理员身份使用电脑
+    （前台窗口属高完整性进程）时，asInvoker 的托盘注入会被系统静默丢弃：
+    SetCursorPos 返回 false、SendInput 返回成功但光标/按键全部无效（err=0，
+    极难排查）。真机实测：同一坐标下管理员进程 SetCursorPos=True 生效，
+    asInvoker 托盘则 False 无效。
+
+    因此选择 requireAdministrator：托盘只在用户显式双击/登录自启时启动一次，
+    提权是「安装型工具」的常规形态；换来的是无论前台是什么权限的窗口都能正常注入。
+    uiAccess 保持 false（真正的 UIAccess 需要受信任目录+签名，本机不满足）。
   -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
       </requestedPrivileges>
     </security>
   </trustInfo>
@@ -24,7 +32,20 @@
   </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
-      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <!--
+        DPI 感知改为 false（2026-11-16 决策，勿轻易改回 PerMonitorV2）。
+
+        原因：鼠标注入必须与 Windows 输入系统使用同一套坐标空间。
+        实测（150% 缩放屏，物理 1920x1200 / 逻辑 1280x800）：
+          · PerMonitorV2 下 GetCursorPos 返回物理像素（如 1685,767），
+            而 SetCursorPos 在该进程里返回 False、err=0、光标完全不动；
+          · 同一台机器、同样坐标，DPI-unaware 的独立进程 SetCursorPos 返回 True，
+            光标正常移动。
+        托盘全部 UI 都是托盘图标+菜单，没有自绘高 DPI 需求，
+        因此统一退到 DPI-unaware（系统会做整体位图缩放），换取注入可靠。
+      -->
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">false</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">unaware</dpiAwareness>
       <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
     </windowsSettings>
   </application>

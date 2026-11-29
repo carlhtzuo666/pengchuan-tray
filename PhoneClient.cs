@@ -27,15 +27,55 @@ public sealed record RemoteClip(long Id, string Text, bool Enter, string Mode, b
 public sealed record RemoteMouse(string Kind, bool Active, int Dx, int Dy, int Clicks);
 
 /// <summary>
+/// 中继推送来的文字/实时帧（方案 A 推送架构，2026-11-28）。
+///
+/// 与 <see cref="RemoteClip"/> 的区别：本类型来自 WebSocket 推送，**不经过手机 HTTP**，
+/// 因此在手机被系统冻结、HTTP 不可达时仍然能送达。字段与 RemoteClip 一一对应，
+/// 只是少了 HTTP 专属的上下文（无需 phone 参数即可注入文字）。
+/// </summary>
+public sealed record RelayClip(
+    long Id, string Text, bool Enter, string Mode, bool FileDeliver, string[] FileNames, bool Realtime);
+
+/// <summary>
 /// 手机局域网服务客户端：只读发件箱 + 流式下载（带 Range 语义的服务端，这里先整文件流式拷贝）。
 /// 令牌走查询参数 <c>?t=</c>（与手机端 <c>authorized()</c> 兼容），不写日志。
 /// </summary>
 public sealed class PhoneClient : IDisposable
 {
+    /// <summary>
+    /// 轮询类请求的超时（2026-11-28 定位到的重大故障根因）。
+    ///
+    /// 事故形态：手机端应用切后台/被系统冻结时，TCP 连接**能建立但不回响应**
+    /// （不会 RST），此前 HttpClient 超时设为 10 分钟，导致一次轮询挂 10 分钟；
+    /// 而 TrayContext 的 `_clipPolling` / `_deliverGate` 重入闸门在此期间一直为「忙」，
+    /// 后续所有手机→电脑投递被静默跳过 —— 用户表现为「边打边传失效」
+    /// 「+号选的图片不会出现在电脑输入框」。一处卡死，全链路瘫痪。
+    ///
+    /// 局域网轮询的正常耗时是毫秒级，8 秒已极宽松；
+    /// 宁可这一次轮询失败（下个 tick 立刻重试），也不能把闸门锁死。
+    /// </summary>
+    private static readonly TimeSpan PollTimeout = TimeSpan.FromSeconds(8);
+
+    /// <summary>
+    /// HttpClient 全局超时：只作为「下载大文件」这类的兜底。
+    /// 轮询类请求一律再套 <see cref="PollTimeout"/> 的 CancellationToken，不依赖这个值。
+    /// 从 10 分钟下调为 2 分钟：即使某处漏了短超时，也不会再锁死 10 分钟。
+    /// </summary>
     private readonly HttpClient _http = new()
     {
-        Timeout = TimeSpan.FromMinutes(10)
+        Timeout = TimeSpan.FromMinutes(2)
     };
+
+    /// <summary>
+    /// 把调用方的 CancellationToken 与「轮询短超时」合并：
+    /// 任一触发即取消，避免轮询把重入闸门长期占住。
+    /// </summary>
+    private static CancellationTokenSource CreatePollCts(CancellationToken ct)
+    {
+        var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(PollTimeout);
+        return cts;
+    }
 
     public async Task<IReadOnlyList<RemoteFile>> ListOutboxAsync(DiscoveredPhone phone, CancellationToken ct = default)
         => await ListAsync(phone, "/api/outbox/list", ct);
@@ -86,11 +126,74 @@ public sealed class PhoneClient : IDisposable
         return new RemoteMouse(kind, active, dx, dy, clicks);
     }
 
+    /// <summary>
+    /// 取走所有「尚未送达的文件投递帧」（补偿重放用）。
+    ///
+    /// 为什么需要它（2026-11-25「+号上传文件点完没反应」根治）：
+    /// <see cref="GetLatestClipAsync"/> 只返回 id &gt; sinceId 的那一条。若在文件投递帧
+    /// 之前先 ack 了一条 id 更大的实时帧，托盘的 _lastClipId 前进后，这条 id 更小的
+    /// 投递帧就被永久跳过——用户以为「+号没反应」。
+    /// 本方法直接问手机「还有哪些投递帧没送达」，与 id 顺序无关，彻底消除该竞态。
+    /// </summary>
+    public async Task<IReadOnlyList<RemoteClip>> GetUndeliveredDeliveriesAsync(
+        DiscoveredPhone phone, CancellationToken ct = default)
+    {
+        var result = new List<RemoteClip>();
+        var url = $"http://{phone.Host}:{phone.Port}/api/clip/undelivered"
+                + $"?t={Uri.EscapeDataString(phone.Token)}";
+        // 短超时：本方法在补偿重放里被调用，且调用方持有 _deliverGate；
+        // 一旦挂住会连带锁死正常投递路径（见 PollTimeout 注释）
+        using var cts = CreatePollCts(ct);
+        using var response = await _http.GetAsync(url, cts.Token);
+        if (!response.IsSuccessStatusCode)
+        {
+            return result;
+        }
+        var json = await response.Content.ReadAsStringAsync(cts.Token);
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return result;
+        }
+        using var doc = JsonDocument.Parse(json);
+        if (!doc.RootElement.TryGetProperty("items", out var items)
+            || items.ValueKind != JsonValueKind.Array)
+        {
+            return result;
+        }
+        foreach (var one in items.EnumerateArray())
+        {
+            if (one.ValueKind != JsonValueKind.Object
+                || !one.TryGetProperty("id", out var idEl)
+                || !idEl.TryGetInt64(out var id))
+            {
+                continue;
+            }
+            var text = one.TryGetProperty("text", out var t) ? t.GetString() ?? string.Empty : string.Empty;
+            var enter = one.TryGetProperty("enter", out var e) && e.ValueKind == JsonValueKind.True;
+            var names = new List<string>();
+            if (one.TryGetProperty("fileNames", out var fn) && fn.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var n in fn.EnumerateArray())
+                {
+                    if (n.ValueKind == JsonValueKind.String)
+                    {
+                        names.Add(n.GetString() ?? string.Empty);
+                    }
+                }
+            }
+            result.Add(new RemoteClip(id, text, enter, string.Empty, true, names.ToArray(), false));
+        }
+        return result;
+    }
+
     public async Task<RemoteClip?> GetLatestClipAsync(DiscoveredPhone phone, long sinceId, CancellationToken ct = default)
     {
         var url = $"http://{phone.Host}:{phone.Port}/api/clip/latest"
                 + $"?t={Uri.EscapeDataString(phone.Token)}&since={sinceId}";
-        var json = await _http.GetStringAsync(url, ct);
+        // 短超时：本方法在 PollClipAsync 里被调用，调用方持有 _clipPolling 闸门；
+        // 挂住会让后续所有文字/实时帧收不到（边打边传失效的根因）
+        using var pollCts = CreatePollCts(ct);
+        var json = await _http.GetStringAsync(url, pollCts.Token);
         if (string.IsNullOrWhiteSpace(json))
         {
             return null;
@@ -140,7 +243,9 @@ public sealed class PhoneClient : IDisposable
         var url = $"http://{phone.Host}:{phone.Port}/api/clip/ack?t={Uri.EscapeDataString(phone.Token)}";
         var payload = JsonSerializer.Serialize(new { text = id.ToString() });
         using var content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json");
-        using var response = await _http.PostAsync(url, content, ct);
+        // 短超时：ack 在轮询闸门内被调用，挂住同样会锁死整条接收链路
+        using var pollCts = CreatePollCts(ct);
+        using var response = await _http.PostAsync(url, content, pollCts.Token);
         response.EnsureSuccessStatusCode();
     }
 
@@ -203,7 +308,19 @@ public sealed class PhoneClient : IDisposable
         IProgress<double>? progress = null,
         CancellationToken ct = default)
     {
-        Directory.CreateDirectory(directory);
+        try
+        {
+            Directory.CreateDirectory(directory);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // 2026-11-23 真机故障：托盘以非管理员启动时 Desktop\贴传 可能被拒（UAC/EDR），
+            // 降级到 %LOCALAPPDATA%\PengchuanTray\downloads，保证文件能落地。
+            directory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "PengchuanTray", "downloads");
+            Directory.CreateDirectory(directory);
+        }
         var dest = Path.Combine(directory, Sanitize(file.Name));
         if (file.Size > 0)
         {
@@ -213,6 +330,11 @@ public sealed class PhoneClient : IDisposable
                 return dest;
             }
         }
+        // 同名文件被其它进程占用（例如用户正在看图/编辑器里开着）时，
+        // 直接覆盖会抛 IOException（真机日志：「The process cannot access the file …
+        // because it is being used by another process」），整次投递失败、图片不会粘贴。
+        // 这里退让成唯一文件名，保证投递成功（宁可多一个副本，也不让用户操作静默失败）。
+        dest = ResolveWritablePath(dest);
         var url = $"http://{phone.Host}:{phone.Port}{file.Url}?t={Uri.EscapeDataString(phone.Token)}";
 
         using var response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
@@ -236,12 +358,127 @@ public sealed class PhoneClient : IDisposable
         return dest;
     }
 
+    /// <summary>
+    /// 返回一个「当前可写」的目标路径：若原路径存在且被其它进程占用，
+    /// 依次尝试 `名字 (1).ext`、`名字 (2).ext`…… 直到找到未被占用的名字。
+    /// 都试不通时返回原路径（让上层走原有异常分支）。
+    /// </summary>
+    private static string ResolveWritablePath(string path)
+    {
+        if (!File.Exists(path) || !IsFileLocked(path))
+        {
+            return path;
+        }
+        var dir = Path.GetDirectoryName(path) ?? string.Empty;
+        var baseName = Path.GetFileNameWithoutExtension(path);
+        var ext = Path.GetExtension(path);
+        for (var i = 1; i <= 20; i++)
+        {
+            var candidate = Path.Combine(dir, $"{baseName} ({i}){ext}");
+            if (!File.Exists(candidate) || !IsFileLocked(candidate))
+            {
+                return candidate;
+            }
+        }
+        return path;
+    }
+
+    /// <summary>目标文件是否被其它进程独占（能被我们读写即视为未锁定）</summary>
+    private static bool IsFileLocked(string path)
+    {
+        try
+        {
+            using var probe = new FileStream(
+                path, FileMode.Open, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None);
+            return false;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // 只读/无权限：无法覆盖，同样按「不可写」处理
+            return true;
+        }
+    }
+
     /// <summary>文件名清洗：避免手机传来的名字带非法字符或路径穿越</summary>
     public static string Sanitize(string name)
     {
         var cleaned = string.Join("_", name.Split(Path.GetInvalidFileNameChars()));
         cleaned = cleaned.Replace("..", "_");
         return cleaned.Length == 0 ? "unnamed" : cleaned;
+    }
+
+    /// <summary>
+    /// 上传一个本地文件到手机（电脑 → 手机，右键「发送到手机」）。
+    ///
+    /// 契约完全照搬局域网网页的上传实现（rawfile/web/app.js 的 putChunk/uploadOne），
+    /// **不新增任何手机端接口**——手机端 /dav/ PUT 早已支持分片与幂等续传：
+    ///   1) 先发 reset=1 的空请求清空同名临时分片（旧正式文件保留到新文件完成才替换）；
+    ///   2) 按 4MB 分片，带 ?offset=N&amp;size=total 逐片 PUT；
+    ///   3) 最后一片带 offset=size 触发服务端 commit，正式替换文件。
+    ///
+    /// 为什么必须分片而不是整包 PUT：手机端有单请求体上限，且分片支持断点续传，
+    /// 网页版本就是这么做的（4MB × 4 并发实测明显快于整包）。
+    /// </summary>
+    public async Task UploadAsync(
+        DiscoveredPhone phone,
+        string localPath,
+        IProgress<double>? progress = null,
+        CancellationToken ct = default)
+    {
+        var info = new FileInfo(localPath);
+        if (!info.Exists)
+        {
+            throw new FileNotFoundException($"文件不存在：{localPath}", localPath);
+        }
+        var total = info.Length;
+        var name = Uri.EscapeDataString(Sanitize(info.Name));
+        var baseUrl = $"http://{phone.Host}:{phone.Port}/dav/{name}?t={Uri.EscapeDataString(phone.Token)}";
+
+        // 1) 预清空：offset=0&reset=1 空体请求，让服务端 TRUNC 掉旧临时分片
+        using (var reset = new HttpRequestMessage(
+            HttpMethod.Put, $"{baseUrl}&offset=0&size={total}&reset=1"))
+        {
+            reset.Content = new ByteArrayContent(Array.Empty<byte>());
+            reset.Content.Headers.ContentType =
+                new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+            using var resetResp = await _http.SendAsync(reset, ct);
+            resetResp.EnsureSuccessStatusCode();
+        }
+
+        // 2) 分片上传（顺序发送：右键发送场景通常单文件，简单可靠优先；
+        //    并发优化留到「批量发送」那一步再引入，避免过早复杂化）
+        const int ChunkSize = 4 * 1024 * 1024;
+        await using var fs = new FileStream(
+            localPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+        var buffer = new byte[ChunkSize];
+        long offset = 0;
+        while (offset < total)
+        {
+            ct.ThrowIfCancellationRequested();
+            var want = (int)Math.Min(ChunkSize, total - offset);
+            var read = await fs.ReadAsync(buffer.AsMemory(0, want), ct);
+            if (read <= 0)
+            {
+                throw new IOException($"读取文件提前结束（offset={offset} total={total}）");
+            }
+            var chunk = new byte[read];
+            Buffer.BlockCopy(buffer, 0, chunk, 0, read);
+
+            using var req = new HttpRequestMessage(
+                HttpMethod.Put, $"{baseUrl}&offset={offset}&size={total}");
+            req.Content = new ByteArrayContent(chunk);
+            req.Content.Headers.ContentType =
+                new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+            using var resp = await _http.SendAsync(req, ct);
+            resp.EnsureSuccessStatusCode();
+
+            offset += read;
+            progress?.Report((double)offset / total);
+        }
     }
 
     public void Dispose() => _http.Dispose();

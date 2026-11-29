@@ -39,3 +39,7 @@ Thumbs.db
 # MSIX 打包中间产物与输出（二进制，不入库；源码 AppxManifest.xml 与 Assets 要入库）
 Package/stage/
 Package/output/
+# 稀疏包目录（开发期「开发者模式松散注册」用的临时位置）：
+# 里面的 dll/exe 是构建产物，清单权威版已并入 Package/AppxManifest.xml，
+# 因此整目录不入库（避免二进制与重复清单漂移）。
+package-sparse/

@@ -97,6 +97,32 @@ else {
 & $dn @pubArgs
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed (exit $LASTEXITCODE)" }
 
+# ---- publish the Explorer context-menu COM server into the SAME stage ----
+# Why: the Windows 11 context-menu verb is delivered by a .NET ComHost DLL that
+# dllhost.exe loads through com:SurrogateServer. That DLL (plus its .deps.json and
+# .runtimeconfig.json) MUST live inside the package, otherwise the surrogate cannot
+# resolve it and the menu item silently does nothing.
+# Publishing into the same stage dir keeps everything at package root, which is what
+# the manifest Path="PengchuanShellExt.comhost.dll" expects.
+$shellExtProj = Join-Path $RepoRoot 'shellext\PengchuanShellExt.csproj'
+if (Test-Path $shellExtProj) {
+    Write-Host '[3b/6] dotnet publish shell extension ...'
+    $extArgs = @('publish', $shellExtProj, '-c', 'Release', '-r', 'win-x64',
+        '-p:PublishSingleFile=false',
+        '-p:DebugType=None',
+        '-o', $stage,
+        '--self-contained', 'false')
+    & $dn @extArgs
+    if ($LASTEXITCODE -ne 0) { throw "dotnet publish (shellext) failed (exit $LASTEXITCODE)" }
+    $comhost = Join-Path $stage 'PengchuanShellExt.comhost.dll'
+    if (-not (Test-Path $comhost)) {
+        throw "ComHost missing after publish: $comhost (check <EnableComHosting>true</EnableComHosting>)"
+    }
+}
+else {
+    Write-Host '[3b/6] shellext project not found, context menu will NOT be packaged'
+}
+
 # ---- stage assets + manifest ----
 $assetsSrc = Join-Path $RepoRoot 'Package\Assets'
 if (-not (Test-Path $assetsSrc)) { throw "Icon assets missing: $assetsSrc (run scripts\gen-msix-icons.ps1 first)" }

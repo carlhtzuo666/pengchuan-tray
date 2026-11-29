@@ -17,6 +17,23 @@ public sealed class AppSettings
     /// <summary>设置版本：用于老版本配置的一次性迁移</summary>
     public int SettingsVersion { get; set; }
 
+    /// <summary>
+    /// 跨网中继地址。默认值是构建期镜像，**权威来源**是
+    /// D:\tools\harness-personal\pengchuan-relay\relay-config.json（与服务端同仓）。
+    /// 换服务器：改那一份 → 重跑 harmony-share\scripts\gen-cloud-config.ps1（手机端）
+    /// → 本机改 settings.json 的 relayUrl 键（托盘端，无需重编译）。
+    /// </summary>
+    public string RelayUrl { get; set; } = "ws://124.221.132.87:46760/";
+
+    /// <summary>
+    /// 云函数 API 基址（share-api：扫码会合 qrTake 等匿名动作走这里）。
+    /// 默认值是构建期镜像，**与手机端 cloud-config.json 的 apiBase 必须一致**
+    /// （生成脚本：harmony-share\scripts\gen-cloud-config.ps1，权威源为腾讯云环境）。
+    /// 换云环境时改 settings.json 的 apiBaseUrl 键即可，无需重编译。
+    /// </summary>
+    public string ApiBaseUrl { get; set; } =
+        "https://cozenote-d1gok705d22b400db-1324572532.ap-shanghai.app.tcloudbase.com/share";
+
     /// <summary>本机扫码贴纸 ID（pc_&lt;机器码&gt;_&lt;随机密钥&gt;，首次使用时生成）</summary>
     public string PcQrId { get; set; } = string.Empty;
 
@@ -69,7 +86,7 @@ public sealed class AppSettings
     /// </summary>
     public bool StartupDefaultApplied { get; set; }
 
-    /// <summary>下载目录；空则用桌面\贴传（旧目录 桌面\碰传share 存在且新目录未建时沿用旧目录）</summary>
+    /// <summary>下载目录；空则用系统「下载」文件夹（2026-11-24 用户明确要求）</summary>
     public string DownloadFolder { get; set; } = string.Empty;
 
     /// <summary>没有发现手机时，「接收文件」是否自动改为打开云端取件页</summary>
@@ -82,28 +99,17 @@ public sealed class AppSettings
             : DownloadFolder;
 
     /// <summary>
-    /// 默认下载目录。
-    ///
-    /// MSIX（Microsoft Store）形态走**系统「下载」文件夹**：
-    /// Store 应用装进 C:\Program Files\WindowsApps\，把文件写桌面既不符合商店应用习惯，
-    /// 也容易让审核觉得行为怪异；系统下载夹是用户对「下载」的默认预期位置。
-    ///
-    /// 免安装版沿用「桌面\贴传」：这是老用户已经习惯的位置，贸然改成下载夹会让
-    /// 升级后的用户找不到历史文件。改名兼容逻辑（新目录未建而旧目录存在时沿用旧目录）同样只对免安装版生效。
+    /// 默认下载目录：统一用系统「下载」文件夹（%USERPROFILE%\Downloads）。
+    /// 2026-11-24 用户明确要求：「电脑端不能自动下载文件到 C 盘的 download 目录下」——
+    /// 免安装版原返回「桌面\贴传」，与用户期望不符。改为 Downloads 后，
+    /// 旧目录「桌面\贴传」如有历史文件仍保留不动，用户可自行迁移。
     /// </summary>
     private static string DefaultDownloadFolder()
     {
-        if (AppRuntime.IsPackaged)
-        {
-            var downloads = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
-            Directory.CreateDirectory(downloads);
-            return downloads;
-        }
-        var desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-        var current = Path.Combine(desktop, "贴传");
-        var legacy = Path.Combine(desktop, "碰传share");
-        return !Directory.Exists(current) && Directory.Exists(legacy) ? legacy : current;
+        var downloads = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+        Directory.CreateDirectory(downloads);
+        return downloads;
     }
 
     /// <summary>

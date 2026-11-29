@@ -19,8 +19,10 @@
     xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
     xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
     xmlns:desktop2="http://schemas.microsoft.com/appx/manifest/desktop/windows10/2"
+    xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+    xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
     xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
-    IgnorableNamespaces="uap uap10 desktop desktop2 rescap">
+    IgnorableNamespaces="uap uap10 desktop desktop2 desktop4 com rescap">
 
   <Identity
       Name="__IDENTITY_NAME__"
@@ -79,6 +81,37 @@
               Enabled="true"
               DisplayName="贴传助手" />
         </desktop:Extension>
+
+        <!--
+          Windows 11 新版右键菜单「用贴传发送到手机」（2026-11-29 并入正式包）。
+          必须是应用级扩展：实测挂到 Package/Extensions 会报
+          C00CE014「不符合父元素内容模型」与「Package extension must not declare SurrogateServer」。
+
+          COM 服务器只能用 SurrogateServer：MSIX 的 com:ComServer 只接受
+          ExeServer / SurrogateServer / TreatAsClass / ProgId，写 InProcServer 会报 C00CE014。
+          系统 dllhost.exe 代理加载该 .NET ComHost DLL，与微软官方右键扩展示例同款做法。
+
+          Class Id 必须与 SendToPhoneCommand.Clsid 完全一致。
+        -->
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer DisplayName="PengchuanShellExt">
+              <com:Class Id="B7F3C2A1-5D4E-4F8A-9C6B-1E2A3D4C5B60"
+                         Path="PengchuanShellExt.comhost.dll"
+                         ThreadingModel="Both" />
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+
+        <!-- 对所有文件类型（Type="*"）生效；多选由 COM 的 GetCount/GetItemAt 支持 -->
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop4:ItemType Type="*">
+              <desktop4:Verb Id="PengchuanSendToPhone"
+                             Clsid="B7F3C2A1-5D4E-4F8A-9C6B-1E2A3D4C5B60" />
+            </desktop4:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
       </Extensions>
     </Application>
   </Applications>

@@ -4,6 +4,264 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/)。
 
+## [0.2.11] - 2026-11-18
+
+硬化：**死常量清理 + 跨端共享配置源**（硬编码审核 P0→P2 全量落地；手机端同批改动见
+`harmony-share` 同日构建，版本号对齐说明见下）。
+
+### 新增（跨端单一事实源）
+
+- **`pengchuan-relay/relay-config.json`**：中继地址的唯一权威定义。
+  - 手机端：`gen-cloud-config.ps1` 读取它生成 `cloud-config.json` 的 `relayUrl`，
+    `MouseRelayClient` 不再持有地址字面量（配置缺失时告警并拒绝启动，不静默降级）；
+  - 托盘端：`AppSettings.RelayUrl`（默认值为构建期镜像，**改服务器直接编辑 settings.json，
+    无需重编译**）；`MouseRelayClient` 构造注入，本类零地址字面量。
+- **`pengchuan-tray/MouseProtocol.cs`**：中继帧协议常量（kind/channel/role）托盘端单一事实源，
+  替换 `MouseRelayClient` 内 7 处字面量；手机端镜像为 `LanPorts.ets` 的 `RELAY_KIND_*`
+  系列（`HttpServer` 的 `MOUSE_KIND_*` 同批接线）。
+- **`Constants.SITE_HOST` / `SITE_BASE`**（手机端）与 **`TrayContext.SiteBase`**（托盘端）：
+  站点域名各自收口为一处，替换手机端 13 处 / 托盘端 3 处 `share.ailinkfree.com` 字面量
+  （含 UI 文案）。与 `module.json5` 的 Application Linking host 三处必须同步，注释已标注。
+- **`AppSettings.ApiBaseUrl`**：云函数基址（`QrOfferClient` 构造注入），
+  与手机端 `cloud-config.json` 的 `apiBase` 必须一致，注释已交叉标注。
+- **中继 README 协议表升级为跨端权威**：补 `hello`/`ping` 帧、修正「默认通道」描述
+  （旧文档还写着已废弃的「默认 lan 等 pref」设计）、新增「局域网发现协议」对照表
+  （组播地址/端口/mDNS 服务类型双端定义位置），4 处常量均加交叉引用注释。
+
+### 修复（死常量）
+
+- **`Constants.ets` 5 个零引用常量处置**：`PROTOCOL_VERSION`/`URI_SCHEME`/`DEFAULT_PORT`/
+  `TRIAL_DAYS` 接线到真实调用点（NfcWrite、HandshakePayload、EntryAbility、WriteTag、
+  DevServer、PendingUploadPanel、MineView、MdnsAdvertiser、LanAnnouncer 共 20+ 处字面量
+  收口）；`CHUNK_SIZE` 删除（4MB 分片的真实实现只在 `rawfile/web/app.js`，ETS 侧仅是
+  接收方，保留会误导维护者）。
+- **看门狗移除开发机路径**：`FindDotnet()` 改为 PATH → ProgramFiles 探测，
+  删除 `D:\dotnet-sdk\dotnet.exe` 首位候选；`start-tray-watchdog.cmd` 同步
+  （ProgramFiles 优先 + `where dotnet` 兜底）；自启任务 `--host` 改指机器级
+  `C:\Program Files\dotnet\dotnet.exe`。
+
+### 工程
+
+- `padHeight` 收口为 `Theme.TOUCHPAD_HEIGHT`（值不变 252；注释澄清 vp 是密度无关单位，
+  **不需要**按 densityPixels 换算——修正此前的错误建议）。
+- 注销账号弹窗 `#FF3B30` 接线 `Theme.RED`（与 color.json 同值，渲染不变）。
+  另两处 `#333333`/`#999999` **不在调色板**、改动会改变渲染，留待设计决策，未动。
+- `STALE_TIMEOUT_MS`↔ 中继 `HEARTBEAT_MS` 的跨仓库数值依赖加双向警告注释
+  （75s 必须 > 30s×2，改一端必须同步另一端）。
+- 版本号对齐：CHANGELOG 此前已记到 0.2.10 但 csproj 停在 0.2.8（前几轮改码未递增），
+  本次一并对齐为 0.2.11。
+- 验证：双端编译 0 错误；真机安装后中继经注入地址连接成功、通道 lan/relay 切换正常、
+  UI 渲染无变化；托盘经自启任务（Highest）拉起，看门狗+托盘进程正常、中继在线。
+
+## [0.2.10] - 2026-11-16
+
+修复：**触控板能收到指令但光标纹丝不动**——根因是进程完整性级别被降为 Low，被 EDR 拦截。
+
+### 修复
+
+- **`cmd.exe start` 把计划任务的 Highest 权限降为 Low（本次失效根因）**
+
+  症状：托盘日志里 `kind=move` 全部 `MoveOk=False`，报
+  `SetCursorPos=False SendInput=True 读回=原地 屏幕=1280x800 err=0`——
+  **指令到达、注入 API 返回成功、光标却完全不动**；而 `kind=click` 一直是 `ClickOk=True`。
+
+  排查过程（三层对照）：
+  | 注入方式 | 结果 |
+  |---|---|
+  | pwsh 内联调用 `SetCursorPos` | ✅ 成功，光标移动 |
+  | 独立 exe（Probe2/Probe3，含 SendInput/mouse_event 三路） | ❌ 全部返回成功但无效 |
+  | 托盘进程 | ❌ 同上 |
+
+  用自建工具读 `TokenIntegrityLevel`，锁定差异：
+  - 管理员 pwsh：`High`
+  - **计划任务(Highest) → cmd.exe → start → 看门狗 → 托盘：`Low`**
+
+  Windows 的 `cmd.exe start` 在部分环境下会把子进程降到 **Low 完整性**
+  （与 EDR/AppContainer 策略相关），Low 完整性进程的鼠标注入被 SentinelOne 静默拦截。
+
+  **处置**：
+  1. 自启任务改为**直接调用 `dotnet.exe`**（不经 `cmd`）：
+     `Execute = D:\dotnet-sdk\dotnet.exe`，
+     `Arguments = "<watchdog.dll>" --target "<tray.dll>" --host "<dotnet>"`
+  2. `RunLevel = Highest`、`LogonType = Interactive`；
+  3. `start-tray-watchdog.cmd` 降级为**仅手动排查用**，注释里写清不要用于提权任务。
+  验证：看门狗与托盘均为 `完整性=High`，`move` 指令 `MoveOk=True` 且光标精确按增量移动。
+
+- **DPI 上下文必须逐线程钉住（配套修复）**
+
+  以 `dotnet <dll>` 方式启动时，`app.manifest` 属于 `dotnet.exe` 宿主而非本程序，
+  清单里的 `dpiAwareness=unaware` **完全不生效**；而
+  `ApplicationConfiguration.Initialize()` 内部会按项目默认设成 PerMonitorV2，
+  导致 `GetSystemMetrics` 报物理尺寸（1920x1200）、`SetCursorPos` 却按逻辑坐标解释。
+  **处置**：`MoveMouse` 内部每次注入前 `SetThreadDpiAwarenessContext(UNAWARE)`
+  （中继回调在后台线程，进程级设置管不到），并在 `InitializeWinForms` 里也提前钉一次。
+  修好后日志屏幕尺寸正确变为 `1280x800`（逻辑尺寸）。
+
+### 工程
+
+- 排查记录：`Get-Process -Name "PengchuanTray"` 查不到进程是正常的——
+  以 dotnet 宿主运行时进程名是 **`dotnet.exe`**，需用
+  `Win32_Process.CommandLine` 过滤，且要加 `-notmatch '-Command'` 排除自身命令。
+- 曾误以为 Microsoft Store 版 0.2.6.0（`WindowsApps` 目录）在跑导致修复不生效，
+  实际是两个版本各有自启通路，Store 版由 MSIX `startupTask` 管理。
+
+## [0.2.9] - 2026-11-16
+
+修复：**从首页进入 App 时跨网触控板完全失效**（房间号只在扫码路径落地）。
+
+### 修复
+
+- **首页内嵌形态拿不到中继房间号（本次失效根因）**
+  手机端只有 `PendingUploadUseCase.registerQr()` 会调 `host.setRelayRoom(qrId)`，
+  而这条路径**只在扫码/NFC 配对时走**。用户真实用法是「配对过一次，之后直接打开
+  首页就用触控板」——首页内嵌形态没有 `qrId` 参数，于是中继从不启动，
+  触控板指令全部写进局域网队列，电脑已跨网、一个字节都收不到。
+  真机证据：手机日志里完全没有「中继启动 / 中继已连接」记录，
+  而托盘侧中继一直在线（`中继已连接 room=pc_...`）。
+  **处置**：
+  1. 新增 `common/RelayRoomPrefs.ets`：把配对成功的房间号持久化到
+     `share_settings`（复用既有 preferences 文件），含 `pc_` 格式校验；
+  2. `startLocal()`（**任何形态都会执行**）读出已保存房间号并接入中继；
+  3. 扫码成功后在 `registerQrOffer()` 里 `saveRelayRoom()`。
+  分层保持：用例层只接收 `savedRelayRoom: string`，不依赖 `@kit.*`。
+  验证：`aa force-stop` 后**普通启动**（无 qrId）→ 日志出现
+  `中继启动 room=pc_08c517d7_...` → `中继已连接` → `中继通道 lan -> relay`。
+
+### 工程
+
+- **清理历史遗留计划任务 `PengchuanTray`**：它指向旧路径
+  `pengchuan-tray\release\framework\PengchuanTray.dll`，与新的「贴传助手」
+  （看门狗）同时自启，造成两个托盘实例抢单实例互斥体、行为错乱。
+  已 `Unregister-ScheduledTask` 删除，当前唯一自启入口是「贴传助手」→ 看门狗。
+
+- 排查教训：用 `Where-Object { $_.CommandLine -like "*路径*" }` 过滤进程时
+  **会匹配到执行该命令的 pwsh 自身**（命令行里就含该路径字符串），
+  误判成「旧实例反复重生」。应追加 `-notmatch '-Command'` 或精确匹配 DLL 结尾。
+
+## [0.2.8] - 2026-11-16
+
+修复：跨网触控板「突然失效、只能重启电脑才好」——三处独立缺陷叠加。
+
+### 修复
+
+- **中继重连循环会静默停摆（直接原因）**
+  `RunAsync` 没有最外层异常兜底。真机实测：网络切换期间中继连续返回 503 约 20 分钟后，
+  连接循环静默终止，此后 **26 分钟内零日志**，而进程和托盘图标都还在——用户看到的就是
+  「触控板突然完全没反应」。
+  **处置**：重连循环拆为「外层 catch-all 永不退出 + 内层重试」，任何未预期异常都记录并继续。
+
+- **单实例互斥体误判导致托盘再也启动不了（隐蔽且致命）**
+  原写法 `new Mutex(true, name, out isFirst)` 用 `isFirst` 判断唯一性，而 `isFirst`
+  只表示「互斥体对象是否本次创建」，与「锁是否被占用」是两件事。托盘异常退出后互斥体
+  对象残留，此后每次启动 `isFirst` 都是 false，程序直接 `another instance is running`
+  静默退出（真机日志连刷两条，而 `Get-Process` 查不到任何实例）。
+  **处置**：改为 `WaitOne(200ms)` **实际尝试获取锁**，并捕获 `AbandonedMutexException`
+  （上一个持有者异常死亡时系统把锁交给我们）；退出时在 `finally` 中释放并 Dispose。
+
+- **开机自启任务写入非法路径（`\"` 残留）**
+  向 `schtasks /create /tr` 传命令时手动把引号转义成 `\"`，而 `ArgumentList` 本身
+  就会按 Windows 规则转义，结果落库的 `Execute` 字段变成字面 `\"D:\...\dotnet.exe\"`
+  ——任务能建成功，但一执行就失败（`Get-ScheduledTask` 里 `Test-Path` 为 False）。
+  **处置**：去掉手动转义，交给 `ArgumentList` 处理；本机已用
+  `Register-ScheduledTask` 重建「贴传助手」任务并验证路径存在。
+
+### 新增
+
+- **托盘中继连接自愈**（`MouseRelayClient.EnsureRunning`）：托盘 ticker 每轮检查一次连接
+  Task 状态，发现已停止就自动拉起并记日志。跨网触控板完全依赖这条循环，这层兜底
+  让「进程活着但中继死了」不再需要用户重启。
+
+- **看门狗进程（事件驱动保活，`watchdog/` 子项目）**
+  托盘被强杀/崩溃后自动拉起，**严格事件驱动、空闲零 CPU、无定时轮询**（遵循 §16 规范）：
+  · 只靠 `Process.WaitForExit()` 内核事件阻塞等待，没有任何 Timer/Sleep 循环；
+  · **区分主动退出与崩溃**：托盘点「退出」时写 `quit-intent.marker`，看门狗看到标记
+    就自身退出不再拉起；崩溃时无标记 → 拉起；
+  · **崩溃退避**：2 分钟窗口内反复退出按 1s→60s 指数退避，避免崩溃循环拖垮机器；
+  · **自身单实例**：用 `WaitOne` 实抢锁（不用 `createdNew`）；
+  · 入口 `scripts/start-tray-watchdog.cmd`（纯 ASCII），开机自启任务改为启动它。
+  验证：杀掉托盘 → 1 秒后自动重启（`托盘异常退出 exitCode=-1，1000ms 后重启`）；
+  写标记后杀进程 → 看门狗识别并自行退出（`检测到主动退出标记，看门狗退出`）。
+
+- **注入成功判定改用读回校验**：`SetCursorPos`/`SendInput` 的返回值在异常场景下不可靠
+  （实测返回 True 但光标不动），现以「光标是否真的到达目标点」为最终判据。
+
+## [0.2.7] - 2026-11-16
+
+修复：触控板驱动光标「指令已到达但光标不动」（跨网中继 + 本机注入两处缺陷）。
+
+### 修复
+
+- **鼠标注入在 150% 缩放屏上完全失效（根因：DPI 感知模式）**
+  真机环境物理 1920×1200、逻辑 1280×800（150% 缩放）。托盘此前声明
+  `PerMonitorV2`，导致 `GetCursorPos` 返回物理像素而 `SetCursorPos` 在同一进程里
+  直接返回 `False`、`err=0`、光标纹丝不动（返回值无错误码，极难排查）。
+  对照实验确认：同机同坐标下，DPI-unaware 的独立进程 `SetCursorPos=True` 且光标正常移动。
+  **处置**：`app.manifest` 的 `dpiAwareness` 改为 `unaware`（+ `dpiAware=false`），
+  `Program.cs` 同步 `SetHighDpiMode(HighDpiMode.DpiUnaware)`（否则会覆盖清单声明）。
+  托盘 UI 仅托盘图标与菜单，无自绘高 DPI 需求，此取舍无副作用。
+
+- **相对位移被指针加速曲线放大 48 倍**
+  原 `MoveMouse` 用 `MOUSEEVENTF_MOVE`（dx/dy 是「鼠标设备单位」），受
+  `MouseSpeed`/`MouseThreshold1/2` 二次放大：实测发 `dx=10` 光标跳 480 像素，
+  连续指令立刻把光标甩到屏幕边缘并卡死，用户体感就是「完全无法操控」。
+  **处置**：改为 `GetCursorPos` + `SetCursorPos` 绝对定位（位移严格等于像素），
+  并以 `SendInput(MOVE|ABSOLUTE)` 归一化绝对定位作为兜底；成功与否用**读回校验**判定
+  （这两个 API 的返回值在异常场景下不可靠）。
+
+- **跨网中继：手机端握手失败后不重连**
+  `MouseRelayClient` 的 `open` 回调在 `err` 分支只调度重试、未清空 `this.ws`，
+  导致 `useRelay()` 仍为 true、指令被 `send()` 吞掉又不回退 LAN 队列 → 触控板静默失效。
+  现补上置空与丢弃，并新增**链路看门狗**（75 秒无下行帧判定假死强制重连）——
+  切网后鸿蒙 `webSocket` 常既不 close 也不报错。
+
+- **跨网中继：`pref` 帧洪泛**
+  触控板激活时主定时器为 30ms，原实现每 tick 都发一次通道偏好（一秒 33 帧刷爆链路）。
+  改为**仅在偏好变化时发送**，并在重连/对端上线时重置去重标记。
+
+- **中继回调指令被静默丢弃**
+  `TrayContext` 在 `Application.Run` 之前构造，此时 `SynchronizationContext.Current`
+  为 null，`_ui?.Post(...)` 直接空跳过。改为在首个 `Application.Idle` 捕获 UI 上下文。
+
+### 工程
+
+- `MoveMouse` 增加失败原因落日志（`LastMouseError`），含起点/目标/读回/屏幕尺寸/err，
+  便于下次直接定位是坐标系、权限还是加速曲线问题。
+- 历史经验对照：本项目的 `.cmd`（经微软签名 `dotnet.exe` 加载程序集）解决的是
+  **EDR 拦截 exe 启动**（现象：双击无反应、「操作被取消」Win32 1223），
+  与本次注入失效无关；历史键盘注入类故障（Ctrl+V 无效、换行误发送）的解法是
+  **换注入通道**（补扫描码、改 Unicode 键入），也不是提权。
+
+## [0.2.8] - 2026-11-16
+
+修复：手机与电脑跨网络（不同 Wi-Fi）时触控板完全无法操控电脑。
+
+### 修复
+
+- **跨网通道选择存在时序死锁（根因）**
+  原设计「手机默认 lan，等电脑 `pref=relay` 才切中继」，而电脑只在**连接成功那一刻**
+  发一次 pref。真实场景中手机往往在电脑之后才连上（或中继重启后双端各自重连、
+  先后差几百毫秒），此时 pref 早已发完 → 手机永远停在 `lan`，触控板指令全部写进
+  局域网队列，电脑已跨网、一个字节都收不到。真机日志铁证：手机端**完全没有**
+  「中继通道 lan -> relay」记录。
+  **处置（双保险）**：
+  1. 手机连上中继即**默认启用 relay**，只有电脑明确回 `pref=lan`（它发现了同网手机）
+     才回退局域网——让默认值站在这边，跨网天然可用；
+  2. 手机连上后主动发 `{"kind":"hello"}`，电脑收到后**强制**回一次 pref（`ForcePref`，
+     绕过「仅在偏好变化时发送」的去重）。
+  验证：手机日志 `中继已连接` → `中继通道 lan -> relay`；真机滑动触控板，
+  电脑侧连续 `move` 帧 `通道=中继` 且 `MoveOk=True`，光标跟手移动。
+
+- **中继心跳只发协议层 ping，手机端看门狗误判链路已死**
+  `ws.ping()` 是 WebSocket 协议层帧，由底层栈自动应答，**不会触发客户端
+  `message` 回调**；而手机端的看门狗靠「是否收到下行帧」判活，于是每分钟都判定
+  「链路已死」并强制重连（真机日志：连续出现「中继 75/80/90 秒无下行帧」）。
+  现中继每次心跳**同时发一条应用层 `{"kind":"ping"}` 文本帧**，双端都能感知存活。
+
+### 工程
+
+- `MouseRelayClient` 三处状态机加固：握手失败清空 `ws`、断线/重连全量落日志、
+  链路看门狗（75 秒无下行帧强制重连，兜住切网后鸿蒙 socket 假死）。
+
 ## [0.2.6] - 2026-11-14
 
 新增：手机当电脑鼠标用（触控板驱动光标 + 双击左键）。
