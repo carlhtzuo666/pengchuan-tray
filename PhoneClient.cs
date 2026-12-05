@@ -17,7 +17,7 @@ public sealed record RemoteFile(string Name, string Url, long Size = 0, long Mti
 /// Id 单调递增，电脑端按 Id 去重，避免同一条反复写入剪贴板。
 /// Enter=true 表示手机端点了「发送」，电脑端送达文字后还要按一次回车。
 /// </summary>
-public sealed record RemoteClip(long Id, string Text, bool Enter, string Mode, bool FileDeliver, string[] FileNames, bool Realtime);
+public sealed record RemoteClip(long Id, string Text, bool Enter, string Mode, bool FileDeliver, string[] FileNames, bool Realtime, string[] FileIds);
 
 /// <summary>
 /// 手机触控板下发的一次鼠标指令（手机端 <c>/api/mouse/latest</c> 返回）。
@@ -34,7 +34,8 @@ public sealed record RemoteMouse(string Kind, bool Active, int Dx, int Dy, int C
 /// 只是少了 HTTP 专属的上下文（无需 phone 参数即可注入文字）。
 /// </summary>
 public sealed record RelayClip(
-    long Id, string Text, bool Enter, string Mode, bool FileDeliver, string[] FileNames, bool Realtime);
+    long Id, string Text, bool Enter, string Mode, bool FileDeliver, string[] FileNames, bool Realtime,
+    string[] FileIds);
 
 /// <summary>
 /// 手机局域网服务客户端：只读发件箱 + 流式下载（带 Range 语义的服务端，这里先整文件流式拷贝）。
@@ -181,9 +182,32 @@ public sealed class PhoneClient : IDisposable
                     }
                 }
             }
-            result.Add(new RemoteClip(id, text, enter, string.Empty, true, names.ToArray(), false));
+            result.Add(new RemoteClip(id, text, enter, string.Empty, true, names.ToArray(), false, ReadFileIds(one)));
         }
         return result;
+    }
+
+    /// <summary>
+    /// 解析帧里的云端文件 id 数组（2026-12-05 跨网根治）。
+    /// 旧版手机不下发该字段时返回空数组，调用方自动退回「只走局域网」的原有行为。
+    /// </summary>
+    private static string[] ReadFileIds(JsonElement root)
+    {
+        var ids = new List<string>();
+        if (root.ValueKind == JsonValueKind.Object
+            && root.TryGetProperty("fileIds", out var el)
+            && el.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var one in el.EnumerateArray())
+            {
+                if (one.ValueKind == JsonValueKind.String)
+                {
+                    var s = one.GetString();
+                    if (!string.IsNullOrWhiteSpace(s)) { ids.Add(s); }
+                }
+            }
+        }
+        return ids.ToArray();
     }
 
     public async Task<RemoteClip?> GetLatestClipAsync(DiscoveredPhone phone, long sinceId, CancellationToken ct = default)
@@ -230,7 +254,9 @@ public sealed class PhoneClient : IDisposable
         // realtime=true：边打边传的打字中间态（允许正文为空，空=清空输入框）；
         // 开关关闭时电脑端直接丢弃，绝不当普通发送处理
         var realtime = root.TryGetProperty("realtime", out var rt) && rt.ValueKind == JsonValueKind.True;
-        return new RemoteClip(id, text, enter, mode, fileDeliver, names.ToArray(), realtime);
+        // 云端文件 id（2026-12-05 跨网根治）：跨网时电脑用 id 换直链下载，不依赖手机局域网
+        var fileIds = ReadFileIds(root);
+        return new RemoteClip(id, text, enter, mode, fileDeliver, names.ToArray(), realtime, fileIds);
     }
 
     /// <summary>

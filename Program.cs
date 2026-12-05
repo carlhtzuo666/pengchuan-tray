@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
@@ -12,6 +13,28 @@ namespace PengchuanTray;
 internal static class Program
 {
     private static Mutex? _singleInstance;
+
+    /// <summary>
+    /// 本进程是否带 MSIX 包标识（打包版返回 true；开发版 dotnet 启动返回 false）。
+    /// 15700 = APPMODEL_ERROR_NO_PACKAGE。
+    /// </summary>
+    private static bool IsPackaged()
+    {
+        try
+        {
+            var length = 0;
+            var rc = GetCurrentPackageFullName(ref length, null);
+            return rc != 15700;
+        }
+        catch
+        {
+            // 老系统没有该 API：按「未打包」处理即可
+            return false;
+        }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetCurrentPackageFullName(ref int packageFullNameLength, System.Text.StringBuilder? packageFullName);
 
     private static void Log(string message)
     {
@@ -66,6 +89,23 @@ internal static class Program
             if (args.Length > 0 && args[0] == "--send")
             {
                 return SendCommand.RunAsync(args).GetAwaiter().GetResult();
+            }
+
+            // 双实例保护（2026-11-30 事故）：
+            // MSIX 打包实例（PengchuanTray.exe）与开发实例（dotnet PengchuanTray.dll）
+            // 各自有独立的单实例互斥体（AppContainer 的命名对象命名空间是隔离的），
+            // 所以两份能同时跑。它们会连同一中继房间 role=pc → 互相顶替（日志里
+            // 8~13 分钟一次的「中继断开/已连接」就是互踢），而且两边 settings.json
+            // 是两份不同的（打包版 realtimeSync=false、开发版 true）→ 表现成
+            // 「文字边打边传时好时坏」。这里让开发实例在打包版存在时主动让步。
+            if (!IsPackaged() && !args.Any(a => a.Equals("--allow-dev", StringComparison.OrdinalIgnoreCase)))
+            {
+                Thread.Sleep(3000); // 给打包版留启动时间（登录时两者几乎同时起来）
+                if (Process.GetProcessesByName("PengchuanTray").Length > 0)
+                {
+                    Log("检测到 MSIX 打包版正在运行，开发实例主动让步退出（调试需要并行时加 --allow-dev）");
+                    return 0;
+                }
             }
 
             // 单实例判定的正确做法：

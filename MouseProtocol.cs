@@ -41,6 +41,31 @@ internal static class MouseProtocol
     /// </summary>
     public const string KindClip = "clip";
 
+    // ---- 演示遥控帧（手机 → 电脑，2026-11-30 新增）----
+    /// <summary>
+    /// 演示遥控：手机当作 PPT 遥控器，中继转发一个语义键名给电脑，电脑转成真实按键。
+    ///
+    /// 为什么传「语义键名」而不是键码：跨端键码表不一致（ArkTS 与 Win32 VK 不同），
+    /// 语义名（next/prev/start/black/exit）是唯一稳定契约；新增按键只加映射不改协议。
+    /// 手机端镜像：LanPorts.ets 的 RELAY_KIND_KEY。
+    /// </summary>
+    public const string KindKey = "key";
+
+    // ---- 云端到达帧（手机 → 电脑，2026-12-01 新增）----
+    /// <summary>
+    /// 云端文件到达通知：手机把文件传到云端成功后推一帧，电脑据此自动打开云端取件页
+    /// （https://share.ailinkfree.com/t/），用户不用再手动点菜单。
+    ///
+    /// 为什么不再做「电脑轮询云端列表」：轮询是每用户每分钟多次云函数调用，
+    /// 历史上已经把账单打过一次（页面里 LAN 轮询那段注释记着同一教训）。
+    /// 走已在线的中继推一帧，云成本为 0，延迟 &lt; 1 秒。
+    ///
+    /// 字段：count（本批文件数）、firstName（首个文件名，用于气泡提示）、
+    /// fileUrls（可选，云端下载直链数组；有它网页才能直接给「下载」按钮）。
+    /// 手机端镜像：LanPorts.ets 的 RELAY_KIND_CLOUD。
+    /// </summary>
+    public const string KindCloud = "cloud";
+
     // ---- 通道值 ----
     /// <summary>局域网轮询（同网）</summary>
     public const string ChannelLan = "lan";

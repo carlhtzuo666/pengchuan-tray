@@ -81,6 +81,15 @@ public sealed class AppSettings
     public bool RealtimeSync { get; set; }
 
     /// <summary>
+    /// 手机把文件传到云端后，是否自动打开云端取件页（2026-12-01 用户要求，**默认开**）。
+    ///
+    /// 触发源是手机经中继推来的 cloud 帧，不做任何云端轮询（轮询会把账单打起来，
+    /// 历史上已踩过）。用户可在托盘菜单里关掉，关掉后仍可手动「打开云端取件页」。
+    /// 老配置无此键时按默认 true 处理（属性初始化器即默认值）。
+    /// </summary>
+    public bool AutoOpenCloudPage { get; set; } = true;
+
+    /// <summary>
     /// 是否已经应用过「默认开机自启」。
     /// 首次运行/从旧版本升级时自动写入 HKCU Run；之后用户手动取消则不再强行恢复。
     /// </summary>
@@ -188,6 +197,18 @@ public sealed class AppSettings
                         loaded.SettingsVersion = 4;
                         loaded.AutoOpenBrowser = false;
                         loaded.AutoDownloadOutbox = true;
+                        loaded.Save();
+                    }
+                    // v5 迁移：把「实时同步输入（边打边传）」默认打开。
+                    //
+                    // 2026-11-30 事故：MSIX 打包实例的 settings.json 里该项是 false（旧默认落盘），
+                    // 于是文字只走「2 秒 HTTP 轮询」；手机一进后台被系统冻结，轮询必然超时 →
+                    // 现象正是「换了网络后文字边打边传失效，但文件和图片照常」。
+                    // 实时帧本应走中继推送（不依赖手机能否被 HTTP 访问），因此该项必须默认开。
+                    if (loaded.SettingsVersion < 5)
+                    {
+                        loaded.SettingsVersion = 5;
+                        loaded.RealtimeSync = true;
                         loaded.Save();
                     }
                     return loaded;

@@ -169,6 +169,8 @@ public sealed class TrayContext : ApplicationContext
 
     private string? _openedToken;
     private string? _openedCloudToken;
+    /// <summary>云端取件客户端（2026-12-05 跨网根治）：局域网不可达时凭 shareId 匿名取文件</summary>
+    private readonly CloudPickupClient _cloudPickup;
     private bool _receiving;
     private bool _exiting;
     /// <summary>右键发送的管道监听取消源（随托盘退出而取消）</summary>
@@ -221,6 +223,8 @@ public sealed class TrayContext : ApplicationContext
     private readonly object _appliedClipLock = new();
     /// <summary>文字轮询异常的日志节流时间（30 秒最多记一次，见 PollClipAsync 的 catch）</summary>
     private DateTime _clipPollErrorAtUtc = DateTime.MinValue;
+    /// <summary>上次「云端文件到达自动打开取件页」的时间（UTC）：10 秒内去重，避免反复抢焦点</summary>
+    private DateTime _lastCloudOpenUtc = DateTime.MinValue;
     private const int AppliedClipCapacity = 500;
 
     /**
@@ -244,11 +248,23 @@ public sealed class TrayContext : ApplicationContext
     private string _lastTypedText = string.Empty;
     /** 实时同步菜单项（勾选状态反映 _settings.RealtimeSync） */
     private readonly ToolStripMenuItem _realtimeItem;
+    /// <summary>「云端文件到达时自动打开取件页」开关项（2026-12-01，默认开）</summary>
+    private readonly ToolStripMenuItem _autoOpenCloudItem;
+    /** 状态外化：只读状态行（手机/中继/健康度），不可点击 */
+    private readonly ToolStripMenuItem _healthItem;
+    /** 「复制诊断信息」：把通道读数放进剪贴板便于反馈（绝不包含正文） */
+    private readonly ToolStripMenuItem _diagCopyItem;
+    /** 健康度图标缓存：只在等级变化时换图，避免每 tick 新建 HICON 造成 GDI 句柄泄漏 */
+    private Icon? _iconOk;
+    private Icon? _iconDegraded;
+    private Icon? _iconDown;
+    private int _lastHealthLevel = -1;
 
     public TrayContext()
     {
         // 云函数基址从设置注入（字段初始化器不能引用 _settings，只能在构造体内装配）
         _qrClient = new QrOfferClient(_settings.ApiBaseUrl);
+        _cloudPickup = new CloudPickupClient(_settings.ApiBaseUrl);
         _statusItem = new ToolStripMenuItem("手机：未发现（贴一下电脑上的 NFC 标签）") { Enabled = false };
         _openLanItem = new ToolStripMenuItem("打开手机局域网页", null, (_, _) => OpenLanPage()) { Enabled = false };
         _receiveItem = new ToolStripMenuItem("接收文件（下载手机发件箱）", null, async (_, _) => await ReceiveAsync());
@@ -286,9 +302,19 @@ public sealed class TrayContext : ApplicationContext
         {
             Checked = _settings.RealtimeSync
         };
+        // 云端文件到达自动打开取件页（2026-12-01，默认开）：手机云端上传成功后托盘自动开浏览器
+        _autoOpenCloudItem = new ToolStripMenuItem("云端文件到达时自动打开取件页", null, (_, _) => ToggleAutoOpenCloud())
+        {
+            Checked = _settings.AutoOpenCloudPage
+        };
+        // 状态外化（2026-11-30）：只读一行，让用户不开日志就能看出通道是绿还是黄
+        _healthItem = new ToolStripMenuItem("状态：初始化…") { Enabled = false };
+        _diagCopyItem = new ToolStripMenuItem("复制诊断信息（反馈用）", null, (_, _) => CopyDiagnostics());
 
         var menu = new ContextMenuStrip();
         menu.Items.Add(_statusItem);
+        menu.Items.Add(_healthItem);
+        menu.Items.Add(_diagCopyItem);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_openLanItem);
         menu.Items.Add(_receiveItem);
@@ -302,11 +328,16 @@ public sealed class TrayContext : ApplicationContext
         menu.Items.Add(_qrUniversalItem);
         menu.Items.Add(_qrListenItem);
         menu.Items.Add(new ToolStripMenuItem("打开云端取件页", null, (_, _) => OpenUrl(CloudPickupPageUrl)));
+        // 网页实时接收（2026-11-30）：把带 room 的链接复制到剪贴板并打开浏览器。
+        // 为什么值得独立入口：这是「任何设备打开浏览器就能实时收手机内容」的唯一入口，
+        // 不需要装托盘、不需要账号——是本地/跨网之外第三条零安装通路。
+        menu.Items.Add(new ToolStripMenuItem("网页实时接收（生成链接）", null, (_, _) => OpenWebLivePage()));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_autoOpenItem);
         menu.Items.Add(_autoDownloadItem);
         menu.Items.Add(_autoClipItem);
         menu.Items.Add(_realtimeItem);
+        menu.Items.Add(_autoOpenCloudItem);
         menu.Items.Add(_startupItem);
         menu.Items.Add(_shellItem);
         menu.Items.Add(new ToolStripMenuItem("打开下载文件夹", null, (_, _) => OpenFolder(_settings.ResolvedDownloadFolder)));
@@ -378,7 +409,8 @@ public sealed class TrayContext : ApplicationContext
                 var hbPhone = ResolvePhone();
                 Log($"[心跳] tick={_tickCount} 手机={(hbPhone is null ? "未发现" : hbPhone.Host)}"
                     + $" 文字轮询占用={_clipPolling} 投递锁占用={_deliverGate.CurrentCount == 0}"
-                    + $" 接收中={_receiving} 重放={_replayBusy}");
+                    + $" 接收中={_receiving} 重放={_replayBusy}"
+                    + $" 实时={_settings.RealtimeSync} 中继下行={RelayDownlinkText()}");
             }
             RefreshStatus();
             _ = CheckQrOfferAsync();
@@ -534,12 +566,177 @@ public sealed class TrayContext : ApplicationContext
             _statusItem.Text = $"手机：已就绪 {phone.Display}";
             _openLanItem.Enabled = true;
         }
-        _icon.Text = Truncate(phone is null ? "贴传 · 未发现手机" : $"贴传 · {phone.Display}", 120);
+        UpdateHealthUi();
+    }
+
+    /// <summary>通道健康度（绿/黄/红）——只用于外化呈现，不改变任何传输行为。</summary>
+    private enum HealthLevel
+    {
+        Down = 0,
+        Degraded = 1,
+        Ok = 2
+    }
+
+    /// <summary>
+    /// 计算通道健康度并外化成「图标颜色 + 托盘提示 + 菜单状态行 + 异常气泡」。
+    ///
+    /// 为什么要有这个：2026-11-30 那次「以为在传、其实没传」的根因是
+    /// 通道已静默失效但界面毫无提示。这里把当时的排查读数产品化——
+    /// 用户不必看日志，一眼就知道是绿（正常）/黄（中继在连但收不到数据）/红（两条通道都没了）。
+    ///
+    /// 判定规则（刻意简单，避免引入新的误报）：
+    ///   · 发现手机（局域网可用）→ 绿
+    ///   · 中继在线且 45 秒内有下行（中继每 30 秒有应用层心跳）→ 绿
+    ///   · 中继在线但超过 45 秒无下行 → 黄（in-process 的 90 秒静默超时正在自动重连）
+    ///   · 中继未连接且未发现手机 → 红
+    /// </summary>
+    private void UpdateHealthUi()
+    {
+        var phone = _discovery.Current;
+        var relay = _relay;
+        var relayOn = relay is not null && relay.IsConnected;
+        var downAge = relayOn ? (DateTime.UtcNow - relay!.LastInboundUtc).TotalSeconds : double.MaxValue;
+
+        HealthLevel level;
+        string verdict;
+        if (phone is not null)
+        {
+            level = HealthLevel.Ok;
+            verdict = $"局域网 · {phone.Display}";
+        }
+        else if (relayOn && downAge <= 45)
+        {
+            level = HealthLevel.Ok;
+            verdict = "中继在线";
+        }
+        else if (relayOn)
+        {
+            level = HealthLevel.Degraded;
+            verdict = $"中继无下行 {downAge:0}s";
+        }
+        else
+        {
+            level = HealthLevel.Down;
+            verdict = "中继未连接";
+        }
+
+        _healthItem.Text = $"状态：{verdict}｜实时同步={(_settings.RealtimeSync ? "开" : "关")}";
+        _icon.Text = Truncate($"贴传 · {verdict}", 120);
+
+        if ((int)level == _lastHealthLevel)
+        {
+            return; // 等级没变：不换图、不弹气泡（避免每 tick 重建 HICON 与打扰）
+        }
+        _lastHealthLevel = (int)level;
+        _icon.Icon = level switch
+        {
+            HealthLevel.Ok => _iconOk ??= BuildStatusIcon(Color.FromArgb(15, 157, 88)),
+            HealthLevel.Degraded => _iconDegraded ??= BuildStatusIcon(Color.FromArgb(230, 160, 0)),
+            _ => _iconDown ??= BuildStatusIcon(Color.FromArgb(198, 40, 40))
+        };
+        Log($"[状态] {verdict}（等级={level}）");
+        if (level != HealthLevel.Ok)
+        {
+            // 只在"掉下去"时提示一次；恢复不弹，避免打扰
+            Notify("贴传通道异常", level == HealthLevel.Down
+                ? "中继未连接且未发现手机。请确认手机贴传已打开、网络正常；托盘菜单「复制诊断信息」可反馈。"
+                : "中继长时间收不到数据，正在自动重连。若持续异常，请复制诊断信息反馈。");
+        }
+    }
+
+    /// <summary>
+    /// 把当前通道读数拼成可粘贴文本（用于反馈）。**绝不包含任何用户正文**——
+    /// 只含地址/状态/计数，避免把剪贴板内容误带出去。
+    /// </summary>
+    private void CopyDiagnostics()
+    {
+        var phone = _discovery.Current;
+        var text = string.Join(Environment.NewLine, new[]
+        {
+            $"时间：{DateTime.Now:yyyy-MM-dd HH:mm:ss}",
+            $"版本：{typeof(TrayContext).Assembly.GetName().Version}",
+            $"手机：{(phone is null ? "未发现" : phone.Display)}",
+            $"中继：{(_relay is null ? "未启动" : (_relay.IsConnected ? "已连接" : "未连接"))}",
+            $"中继下行：{RelayDownlinkText()}",
+            $"实时同步：{_settings.RealtimeSync}　文字投递模式：{_settings.ClipDeliveryMode}",
+            $"轮询占用：{_clipPolling}　投递锁占用：{_deliverGate.CurrentCount == 0}　接收中：{_receiving}",
+            $"中继地址：{_settings.RelayUrl}",
+            $"数据目录：{AppSettings.DataDirectory()}"
+        });
+        // 剪贴板写入必须放后台线程：Windows 剪贴板可能被别的程序独占，
+        // .NET 会重试约 1 秒，放在 UI 线程上就等于卡住消息泵
+        //（2026-11-30 的 UI 停摆事故已证明：UI 一卡，轮询/中继回调全停）。
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                Clipboard.SetDataObject(text, false);
+                RunOnUi(() => Notify("诊断信息已复制", "已放入剪贴板（不含任何正文内容），可直接粘贴反馈。"));
+            }
+            catch (Exception ex)
+            {
+                Log($"复制诊断信息失败：{ex.GetType().Name}: {ex.Message}");
+                RunOnUi(() => Notify("诊断信息复制失败", "剪贴板被其他程序占用，请稍后重试。"));
+            }
+        });
+    }
+
+    /// <summary>状态图标：与主图标同一套圆形底 + 白色「碰」，只换底色（绿/黄/红）。</summary>
+    private static Icon BuildStatusIcon(Color rgb)
+    {
+        using var bitmap = new Bitmap(32, 32);
+        using (var graphics = Graphics.FromImage(bitmap))
+        {
+            graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            graphics.Clear(Color.Transparent);
+            using var brush = new SolidBrush(rgb);
+            graphics.FillEllipse(brush, 1, 1, 30, 30);
+            using var font = new Font("Microsoft YaHei", 15, FontStyle.Bold, GraphicsUnit.Pixel);
+            using var textBrush = new SolidBrush(Color.White);
+            var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+            graphics.DrawString("碰", font, textBrush, new RectangleF(0, 0, 32, 34), format);
+        }
+        return Icon.FromHandle(bitmap.GetHicon());
+    }
+
+    /// <summary>
+    /// 网页实时接收（2026-11-30，方案 A 的网页端）：
+    /// 复制带 room 的链接到剪贴板并打开浏览器。链接里的 room 就是本机 PcQrId，
+    /// 网页用 role=web 进同一中继房间，只读接收手机推来的文字/文件。
+    /// </summary>
+    private void OpenWebLivePage()
+    {
+        // 2026-12-01：页面从 relay.ailinkfree.com 合并进 share 站点（relay 域只保留 wss 端点，
+        // 旧地址会 302 过来），用户只需记一个域名。
+        var url = $"https://share.ailinkfree.com/t/?room={Uri.EscapeDataString(_settings.PcQrId)}";
+        try
+        {
+            // 剪贴板可能被别的程序占用会重试约 1 秒，必须放后台线程（不能卡 UI）
+            var text = url;
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    Clipboard.SetDataObject(text, false);
+                    RunOnUi(() => Notify("网页实时接收链接已复制", "已复制到剪贴板，可在任何设备浏览器打开。"));
+                }
+                catch
+                {
+                    // 复制失败不影响打开浏览器
+                }
+            });
+            Log($"[网页实时] 生成链接 room={_settings.PcQrId}");
+            OpenUrl(url);
+        }
+        catch (Exception ex)
+        {
+            Log($"打开网页实时页失败：{ex.GetType().Name}: {ex.Message}");
+            Notify("无法打开网页", "请手动访问 https://relay.ailinkfree.com/ 并填入连接码。");
+        }
     }
 
     private void OpenLanPage()
-    {
-        var phone = _discovery.Current;
+    {        var phone = _discovery.Current;
         if (phone is null)
         {
             Notify("没有发现手机", "请让手机贴一下 NFC 标签并停留在待上传页");
@@ -1048,6 +1245,26 @@ public sealed class TrayContext : ApplicationContext
     /// 这正是「边打边传失效」的根治点。文件投递除外：它需要从手机下载文件，
     /// 仍交给轮询路径（推送到达后会在去重集合里登记，轮询只补 ack 不重复注入）。
     /// </summary>
+    /// <summary>
+    /// 心跳里的「中继下行」读数：用来区分「socket 连着但早就不收帧」（僵尸连接）
+    /// 与「链路正常、只是手机没发东西」。换网掉线排查时靠它一眼定性
+    ///（中继每 30 秒有应用层心跳，读数持续变大 = 链路已死）。
+    /// </summary>
+    private string RelayDownlinkText()
+    {
+        var relay = _relay;
+        if (relay is null)
+        {
+            return "未启动";
+        }
+        if (!relay.IsConnected)
+        {
+            return "未连接";
+        }
+        var sec = (int)(DateTime.UtcNow - relay.LastInboundUtc).TotalSeconds;
+        return $"{sec}s前";
+    }
+
     private void ApplyRelayClip(RelayClip c)
     {
         if (IsClipApplied(c.Id))
@@ -1076,6 +1293,14 @@ public sealed class TrayContext : ApplicationContext
         Log($"[推送帧] id={c.Id} realtime={c.Realtime} enter={c.Enter} len={c.Text.Length} target=[{target}]");
         try
         {
+            // 实时帧（打字中间态）只在「实时同步输入」打开时才落键盘。
+            // 关闭时它只是中间态：整段键入会把「你好」变成「你好你好世界」，
+            // 与轮询路径（PollClipAsync 里的同款判断）保持同一语义。
+            if (c.Realtime && !_settings.RealtimeSync)
+            {
+                Log($"[推送帧] realtime 帧跳过（实时同步开关关闭）id={c.Id} len={c.Text.Length}");
+                return;
+            }
             if (_settings.RealtimeSync && !c.Enter)
             {
                 ApplyRealtimeDiff(c.Text, target);
@@ -1111,9 +1336,41 @@ public sealed class TrayContext : ApplicationContext
         var phone = ResolvePhone();
         if (phone is null)
         {
-            // 手机此刻没被发现：交回轮询路径（撤销登记，让它有机会接手）
+            // 跨网兜底（2026-12-05）：手机与电脑连不同 Wi-Fi/热点时局域网必然到不了，
+            // 但帧里带了云端分享 id（手机上传时创建），凭它匿名换直链即可取到文件。
+            // 这条路只要中继通就成立——中继本来就是文字通道，现在文件也能走了。
+            if (c.FileIds is { Length: > 0 } shareIds)
+            {
+                Log($"[推送帧] 未发现手机，改走云端取件 id={c.Id} shareIds={shareIds.Length}");
+                if (!await _deliverGate.WaitAsync(TimeSpan.FromSeconds(8)))
+                {
+                    Log($"[推送帧] 云端取件等待投递锁超时 id={c.Id}");
+                    return;
+                }
+                try
+                {
+                    var cloudOk = await DeliverFromCloudAsync(shareIds, c.FileNames);
+                    if (cloudOk)
+                    {
+                        // 跨网时没有手机连接对象，无法回连 ack；手机端该帧会自然过期，
+                        // 不影响投递结果（文件已经落到电脑上）。
+                        Log($"[推送帧] 云端取件完成 id={c.Id}");
+                    }
+                    else
+                    {
+                        UnmarkClipApplied(c.Id);
+                        Log($"[推送帧] 云端取件失败，交回轮询 id={c.Id}");
+                    }
+                }
+                finally
+                {
+                    _deliverGate.Release();
+                }
+                return;
+            }
+            // 老版本手机不带 shareId：交回轮询路径（撤销登记，让它有机会接手）
             UnmarkClipApplied(c.Id);
-            Log($"[推送帧] 文件投递暂缓（未发现手机）id={c.Id} names={c.FileNames.Length}");
+            Log($"[推送帧] 文件投递暂缓（未发现手机，且帧内无云端凭据）id={c.Id} names={c.FileNames.Length}");
             return;
         }
         // 与轮询路径互斥：同一批文件不能被粘贴两次
@@ -1140,6 +1397,58 @@ public sealed class TrayContext : ApplicationContext
         {
             _deliverGate.Release();
         }
+    }
+
+    /// <summary>
+    /// 跨网投递：凭手机上传时创建的分享 id 从云端取文件（2026-12-05）。
+    ///
+    /// 为什么不用 download 接口：那个需要登录 token，而托盘没有账号会话；
+    /// shareResolve 是公开取件入口（服务端按设备限频防枚举），正好适配。
+    /// 取回后与局域网路径走同一套落地逻辑（下载目录 + 粘贴到焦点输入框），
+    /// 用户完全感知不到走了哪条通道。
+    /// </summary>
+    private async Task<bool> DeliverFromCloudAsync(string[] shareIds, string[] expectedNames)
+    {
+        var saved = new List<string>();
+        var index = 0;
+        foreach (var shareId in shareIds)
+        {
+            var name = index < expectedNames.Length ? expectedNames[index] : string.Empty;
+            index++;
+            var picked = await _cloudPickup.ResolveAsync(shareId);
+            if (picked is null)
+            {
+                Log($"云端取件：shareResolve 失败 shareId={shareId} name={name}");
+                continue;
+            }
+            var path = await _cloudPickup.DownloadAsync(picked, _settings.ResolvedDownloadFolder);
+            if (path is null)
+            {
+                Log($"云端取件：下载失败 name={picked.Name}");
+                continue;
+            }
+            _received.Add($"cloud:{shareId}");
+            saved.Add(path);
+            Log($"云端取件成功 name={picked.Name} → {path}");
+        }
+        if (saved.Count == 0)
+        {
+            return false;
+        }
+        // 与局域网路径完全一致：粘贴到焦点输入框，失败则定位文件让用户拖入
+        var target = TextInjector.DescribeForegroundWindow();
+        if (FileInjector.IsSupported && FileInjector.PasteFiles(saved.ToArray()))
+        {
+            Notify($"已投递 {saved.Count} 个文件", "跨网云端送达，已粘贴到当前输入框");
+            Log($"云端取件投递完成 count={saved.Count} 已粘贴 target=[{target}]");
+        }
+        else
+        {
+            FileInjector.RevealInExplorer(saved.ToArray());
+            Notify($"已下载 {saved.Count} 个文件", "跨网云端送达，已保存到下载目录");
+            Log($"云端取件投递完成 count={saved.Count} 未粘贴已定位文件 target=[{target}]");
+        }
+        return true;
     }
 
     /// <summary>登记已注入的帧 id；已存在返回 false（= 本次应跳过注入）</summary>
@@ -1353,6 +1662,22 @@ public sealed class TrayContext : ApplicationContext
     }
 
 
+    /// <summary>
+    /// 切换「云端文件到达时自动打开取件页」（2026-12-01，默认开）。
+    /// 关闭后仍可从菜单手动「打开云端取件页」，只是不再自动弹浏览器抢焦点。
+    /// </summary>
+    private void ToggleAutoOpenCloud()
+    {
+        _settings.AutoOpenCloudPage = !_settings.AutoOpenCloudPage;
+        _autoOpenCloudItem.Checked = _settings.AutoOpenCloudPage;
+        _settings.Save();
+        Notify(_settings.AutoOpenCloudPage ? "已开启「云端文件到达自动打开取件页」" : "已关闭自动打开取件页",
+            _settings.AutoOpenCloudPage
+                ? "手机上传到云端后会自动在浏览器打开取件页"
+                : "手机上传后只会弹提示，需要时手动打开");
+        Log($"云端自动打开取件页 -> {_settings.AutoOpenCloudPage}");
+    }
+
     private void ToggleAutoOpen()
     {
         _settings.AutoOpenBrowser = !_settings.AutoOpenBrowser;
@@ -1471,6 +1796,49 @@ public sealed class TrayContext : ApplicationContext
                     {
                         ApplyRelayClip(clip);
                     }
+                });
+            };
+            // 演示遥控键（2026-11-30）：手机点 ←/→/F5/B/ESC，电脑按键注入到当前焦点窗口
+            //（用户需先把 PPT/放映窗口切到前台，SendInput 走的是键盘焦点）。
+            _relay.OnKey = semantic =>
+            {
+                RunOnUi(() =>
+                {
+                    if (_exiting)
+                    {
+                        return;
+                    }
+                    var ok = TextInjector.PressPresentationKey(semantic);
+                    Log($"[遥控] key={semantic} ok={ok} target=[{TextInjector.DescribeForegroundWindow()}]");
+                });
+            };
+            // 云端文件到达（2026-12-01）：手机云端上传成功后经中继推一帧，
+            // 这里自动打开云端取件页，用户不用再手动点菜单。
+            // 只在「真的上传成功」时才会收到该帧；托盘不在线时手机不推，也不做任何轮询补偿
+            //（轮询会把云函数账单打起来，历史上已踩过）。
+            _relay.OnCloudArrived = (count, firstName) =>
+            {
+                RunOnUi(() =>
+                {
+                    if (_exiting || !_settings.AutoOpenCloudPage)
+                    {
+                        Log($"[云端] 收到到达通知但自动打开已关闭，忽略 count={count}");
+                        return;
+                    }
+                    // 去重：同一批上传可能连推几帧，10 秒内只开一次浏览器，避免反复抢焦点
+                    var now = DateTime.UtcNow;
+                    if ((now - _lastCloudOpenUtc).TotalSeconds < 10)
+                    {
+                        Log($"[云端] 10 秒内已打开过取件页，跳过本次 count={count}");
+                        return;
+                    }
+                    _lastCloudOpenUtc = now;
+                    var detail = count > 0
+                        ? $"{count} 个文件已上传到云端" + (firstName.Length > 0 ? $"（{firstName}）" : string.Empty)
+                        : "文件已上传到云端";
+                    Log($"[云端] 自动打开取件页：{detail}");
+                    Notify(detail, "已在浏览器打开云端取件页，登录同一账号即可下载。");
+                    OpenUrl(CloudPickupPageUrl);
                 });
             };
             _relay.Start();

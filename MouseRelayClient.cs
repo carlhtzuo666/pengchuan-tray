@@ -43,6 +43,18 @@ public sealed class MouseRelayClient : IDisposable
     /// </summary>
     public Action<RelayClip>? OnClip { get; set; }
 
+    /// <summary>
+    /// 收到手机发来的演示遥控键（语义键名：next/prev/start/black/exit/space）。
+    /// 后台线程回调，调用方需自行封送 UI；为 null 时该帧被忽略。
+    /// </summary>
+    public Action<string>? OnKey { get; set; }
+
+    /// <summary>
+    /// 收到手机「云端上传完成」通知（2026-12-01）：参数为 (本批文件数, 首个文件名)。
+    /// 后台线程回调，调用方需自行封送 UI；为 null 时该帧被忽略。
+    /// </summary>
+    public Action<int, string>? OnCloudArrived { get; set; }
+
     /// <param name="room">房间号 = 本机 PcQrId（手机扫码后入同一房间）</param>
     /// <param name="relayUrl">中继 WebSocket 地址（settings.json 的 relayUrl，默认值见 AppSettings）</param>
     /// <param name="onMouse">收到手机触控板指令的回调（在后台线程执行，调用方需自行封送）</param>
@@ -62,6 +74,24 @@ public sealed class MouseRelayClient : IDisposable
 
     /// <summary>中继当前是否在线</summary>
     public bool IsConnected => Volatile.Read(ref _connected) == 1;
+
+    /// <summary>
+    /// 最近一次收到下行帧（含中继每 30 秒的应用层心跳）的时间，心跳诊断用。
+    /// 「socket 还 Established、但这里很久没动」= 僵尸连接（见 ReceiveTimeout 注释）。
+    /// </summary>
+    private DateTime _lastInboundUtc = DateTime.UtcNow;
+    public DateTime LastInboundUtc => _lastInboundUtc;
+
+    /// <summary>
+    /// 单次接收的最长等待：中继每 30 秒会发一帧应用层心跳，90 秒无任何下行即判定链路已死。
+    ///
+    /// 2026-11-30 事故（换网后「文字边打边传」彻底失效）的关键一环：
+    /// 换网瞬间 TCP 往往被静默掐断（没有 RST），而 <c>ClientWebSocket.ReceiveAsync</c>
+    /// **本身没有超时**，await 会永久挂住 —— 既不抛异常也不重连，socket 一直呈 Established，
+    /// 而 <c>EnsureRunning()</c> 只看 Task 状态，永远看不到问题。
+    /// 加了这个超时后，链路一静默就主动 Abort + 重连，协议探测（hello→pref）也随之恢复。
+    /// </summary>
+    private static readonly TimeSpan ReceiveTimeout = TimeSpan.FromSeconds(90);
 
     /// <summary>启动常驻连接循环（幂等）</summary>
     public void Start()
@@ -219,7 +249,31 @@ public sealed class MouseRelayClient : IDisposable
         var message = new StringBuilder();
         while (ws.State == WebSocketState.Open && !_cts.IsCancellationRequested)
         {
-            var result = await ws.ReceiveAsync(buffer, _cts.Token);
+            WebSocketReceiveResult result;
+            // 每次接收都套一层「90 秒静默」超时（见 ReceiveTimeout 注释）：
+            // 超时说明链路已死，必须主动 Abort + 让外层循环重连，不能无限 await。
+            using (var receiveCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token))
+            {
+                receiveCts.CancelAfter(ReceiveTimeout);
+                try
+                {
+                    result = await ws.ReceiveAsync(buffer, receiveCts.Token);
+                }
+                catch (OperationCanceledException) when (!_cts.IsCancellationRequested)
+                {
+                    _log($"中继下行静默 {(int)ReceiveTimeout.TotalSeconds} 秒（连心跳都没到），判定链路已死，主动重建连接");
+                    try
+                    {
+                        ws.Abort();
+                    }
+                    catch
+                    {
+                        // Abort 失败不影响外层重建
+                    }
+                    return;
+                }
+            }
+            _lastInboundUtc = DateTime.UtcNow;
             if (result.MessageType == WebSocketMessageType.Close)
             {
                 return;
@@ -260,14 +314,41 @@ public sealed class MouseRelayClient : IDisposable
                 return;
             }
             if (kind == MouseProtocol.KindPeer)
-            {
-                var role = root.TryGetProperty("role", out var roleEl) ? roleEl.GetString() : null;
+            {                var role = root.TryGetProperty("role", out var roleEl) ? roleEl.GetString() : null;
                 var online = root.TryGetProperty("online", out var onlineEl) && onlineEl.ValueKind == JsonValueKind.True;
                 if (role == MouseProtocol.RolePhone && online)
                 {
                     // 手机上线：新连上的对端不知道当前偏好，必须无条件重发一次
                     OnPhoneOnline?.Invoke();
                 }
+                return;
+            }
+            // 云端到达帧（2026-12-01）：手机云端上传成功后推来，通知上层打开云端取件页
+            if (kind == MouseProtocol.KindCloud)
+            {
+                var cloudCount = root.TryGetProperty("count", out var ccEl) && ccEl.ValueKind == JsonValueKind.Number
+                    ? ccEl.GetInt32()
+                    : 0;
+                var firstName = root.TryGetProperty("firstName", out var fnEl) && fnEl.ValueKind == JsonValueKind.String
+                    ? fnEl.GetString() ?? string.Empty
+                    : string.Empty;
+                _log($"[中继] 收到云端到达 count={cloudCount} 首个={(firstName.Length > 0 ? firstName : "(未提供)")}");
+                OnCloudArrived?.Invoke(cloudCount, firstName);
+                return;
+            }
+            // 演示遥控帧（手机 → 电脑，2026-11-30）：语义键名交给上层转真实按键
+            if (kind == MouseProtocol.KindKey)
+            {
+                var semantic = root.TryGetProperty("key", out var keyEl) && keyEl.ValueKind == JsonValueKind.String
+                    ? keyEl.GetString() ?? string.Empty
+                    : string.Empty;
+                if (semantic.Length == 0)
+                {
+                    _log("[中继] 收到 key 帧但缺 key 字段，丢弃");
+                    return;
+                }
+                _log($"[中继] 收到遥控键 key={semantic}");
+                OnKey?.Invoke(semantic);
                 return;
             }
             // 文字/实时帧推送（方案 A，2026-11-28）：手机主动推来，不依赖托盘能否访问手机 HTTP
@@ -341,7 +422,20 @@ public sealed class MouseRelayClient : IDisposable
                 }
             }
         }
-        return new RelayClip(id, text, enter, mode, fileDeliver, names.ToArray(), realtime);
+        // 云端分享 id（2026-12-05 跨网根治）：局域网不可达时凭它匿名取件
+        var fileIds = new List<string>();
+        if (root.TryGetProperty("fileIds", out var idsEl) && idsEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var one in idsEl.EnumerateArray())
+            {
+                if (one.ValueKind == JsonValueKind.String)
+                {
+                    var s = one.GetString();
+                    if (!string.IsNullOrWhiteSpace(s)) { fileIds.Add(s!); }
+                }
+            }
+        }
+        return new RelayClip(id, text, enter, mode, fileDeliver, names.ToArray(), realtime, fileIds.ToArray());
     }
 
     private async Task SendAsync(object frame)    {

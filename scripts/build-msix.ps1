@@ -65,6 +65,34 @@ $signtool = Find-SdkTool 'signtool.exe'
 if (-not $makeappx) { throw 'makeappx.exe not found in NuGet cache (microsoft.windows.sdk.buildtools).' }
 Write-Host "[1/6] makeappx: $makeappx"
 
+# ---- stop the running tray BEFORE publishing ----
+# Why: dotnet publish / build copies into bin\...\PengchuanTray.dll. If the tray is
+# running it holds that file and MSBuild fails with MSB3027/MSB3021 (the single most
+# common failure of this script). Stop both forms:
+#   * packaged  -> PengchuanTray.exe
+#   * dev       -> dotnet.exe hosting PengchuanTray.dll (and the watchdog that restarts it)
+# Note: the filter must exclude this PowerShell process itself, whose command line also
+# contains the word "PengchuanTray.dll".
+$runningTray = @(Get-Process -Name PengchuanTray -ErrorAction SilentlyContinue)
+$devHosts = @(Get-CimInstance Win32_Process -Filter "Name='dotnet.exe'" -ErrorAction SilentlyContinue |
+    Where-Object {
+        $_.CommandLine -and
+        ($_.CommandLine -notmatch 'pwsh') -and
+        ($_.CommandLine -match 'PengchuanWatchdog\.dll|PengchuanTray\.dll')
+    })
+if ($runningTray.Count -gt 0 -or $devHosts.Count -gt 0) {
+    Write-Host '[0/6] stopping running tray / watchdog so the DLL is not locked ...'
+    foreach ($p in $runningTray) { Write-Host "      stop packaged pid=$($p.Id)"; Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+    foreach ($p in $devHosts) { Write-Host "      stop dev pid=$($p.ProcessId)"; Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    # Stop the scheduled task that hosts the tray watchdog (matched by its command line,
+    # so no non-ASCII task-name literal is needed in this ASCII-only script).
+    Get-ScheduledTask -ErrorAction SilentlyContinue |
+        Where-Object { ($_.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -match 'PengchuanWatchdog' } |
+        ForEach-Object { Stop-ScheduledTask -TaskName $_.TaskName -ErrorAction SilentlyContinue }
+    Start-Sleep -Seconds 3
+    Write-Host '[0/6] tray stopped (restart it after the build)'
+}
+
 # ---- version from csproj (single source of truth), padded to 4 segments ----
 $csproj = Join-Path $RepoRoot 'PengchuanTray.csproj'
 $csprojText = [System.IO.File]::ReadAllText($csproj)

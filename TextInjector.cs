@@ -155,6 +155,39 @@ internal static class TextInjector
         return $"{cls} | {t}";
     }
 
+    /// <summary>
+    /// 演示遥控：注入一个语义键（2026-11-30）。
+    ///
+    /// 用 SendInput 走键盘通道，因此**目标是当前焦点窗口**——用户需先把 PPT/Keynote
+    /// 窗口切到前台。返回值只表示 SendInput 是否被系统接受，不表示目标程序真的响应
+    ///（参见 PITFALLS TC-023 附录：SendInput 会"返回成功但被静默忽略"）。
+    /// </summary>
+    internal static bool PressPresentationKey(string semantic)
+    {
+        ushort vk;
+        ushort scan;
+        switch (semantic)
+        {
+            case "next":   // 下一页 / 右方向键
+                vk = 0x27; scan = 0x4D; break;
+            case "prev":   // 上一页 / 左方向键
+                vk = 0x25; scan = 0x4B; break;
+            case "start":  // 从头放映
+                vk = 0x74; scan = 0x3F; break; // F5
+            case "black":  // 黑屏（PowerPoint 的 B 键）
+                vk = 0x42; scan = 0x30; break; // 'B'
+            case "exit":   // 结束放映
+                vk = 0x1B; scan = 0x01; break; // ESC
+            case "space":
+                vk = 0x20; scan = 0x39; break;
+            default:
+                return false;
+        }
+        return Send(
+            KeyboardKey(vk, scan, false),
+            KeyboardKey(vk, scan, true));
+    }
+
     /// <summary>发送一次回车：等价用户按下 Enter（用于「手机点发送 → 电脑把内容发出去」）</summary>
     internal static bool PressEnter()
     {
