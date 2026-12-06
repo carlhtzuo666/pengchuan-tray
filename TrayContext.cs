@@ -1334,95 +1334,122 @@ public sealed class TrayContext : ApplicationContext
         {
             Log("[推送帧] 本机不支持文件粘贴，仅下载到下载目录");
         }
-        var shareIds = c.FileIds ?? Array.Empty<string>();
-        var phone = ResolvePhone();
 
-        // ===== ① 先试局域网（证明手机真的可达时才用） =====
+        // 通道链（2026-12-06 多平台铺路）：按优先级依次尝试，任一成功即完成。
         //
-        // ⚠️ 关键陷阱（2026-12-06 用户实测「跨网文字能传、文件传不过去」的根因）：
-        // ResolvePhone() 命中 _lastKnownPhone 兜底，跨网时**仍会返回过期的手机对象**
-        // （那个兜底本来是为「手机切后台但 HTTP 还活着」设计的）。
-        // 旧代码因此走局域网分支 → HTTP 打不到旧 IP → 「交回轮询」→ 轮询打的是同一个
-        // 不可达 IP → 文件永久丢失。
-        // 正确做法：局域网只是**优先尝试**，失败必须继续走云端，不能直接放弃。
-        if (phone is not null)
+        // 顺序「局域网 → 云端」：
+        //   · 同网走局域网更快、不耗云端额度；
+        //   · 跨网时局域网会快速失败（各通道自己控超时），再落到云端。
+        //
+        // 为什么改成链式而不是原来的 if/else：原实现靠「有没有手机对象」决定分支，
+        // 而 _lastKnownPhone 兜底会让过期的手机对象看起来永远可用 →
+        // 跨网时走进局域网死路、云端分支执行不到（TC-031）。
+        // 抽象成通道后，新增平台（Android/iOS）只需实现 IFileSource 并注册，
+        // 本方法不用改。
+        var chain = new FileSourceChain(Log, new LanFileSource(this), new CloudFileSource(this));
+        if (await chain.DeliverAsync(c, CancellationToken.None))
         {
-            // 「当前真发现」与「兜底记忆」必须分开对待（2026-12-06）：
-            // _discovery.Current 为 null 说明 mDNS 此刻没扫到手机，
-            // 而 _lastKnownPhone 只是上次同网的对象。
-            // 跨网时正是这个状态——若仍按默认 HTTP 超时去试局域网，
-            // 实测会白等约 35 秒（09:47:58 帧 → 09:48:33 TaskCanceledException），
-            // 用户看到的就是「点了没反应」。因此未真发现时给一个短超时快速失败，
-            // 立刻落到云端兜底。
-            var freshlyDiscovered = _discovery.Current is not null;
-            // 有云端兜底（帧里带 shareId）时**不必死等**局域网：
-            // 实测不可达时默认超时会白等 21 秒（14:26:02 → 14:26:23），
-            // 用户体感就是「点了没反应」。5 秒足够本网建立连接+列目录，
-            // 超时立刻转云端，体感从 21 秒降到约 6 秒。
-            var lanTimeoutMs = shareIds.Length > 0 ? 5000 : (freshlyDiscovered ? 0 : 2500);
-            if (!freshlyDiscovered)
-            {
-                Log($"[推送帧] 手机未被 mDNS 发现（疑似跨网），局域网仅快速试探 {lanTimeoutMs}ms id={c.Id}");
-            }
-            if (await _deliverGate.WaitAsync(TimeSpan.FromSeconds(8)))
-            {
-                var lanOk = false;
-                using var lanCts = lanTimeoutMs > 0 ? new CancellationTokenSource(lanTimeoutMs) : null;
-                try
-                {
-                    Log($"[推送帧] 开始局域网投递 id={c.Id} count={c.FileNames.Length} names=[{string.Join(",", c.FileNames)}]");
-                    lanOk = await DeliverFilesAsync(phone, c.FileNames, lanCts?.Token ?? CancellationToken.None);
-                    if (lanOk)
-                    {
-                        await _phone.AckClipAsync(phone, c.Id);
-                        Log($"[推送帧] 文件投递完成（局域网）id={c.Id}");
-                        return;
-                    }
-                    Log($"[推送帧] 局域网未取到文件，改走云端兜底 id={c.Id} shareIds={shareIds.Length}");
-                }
-                catch (Exception ex)
-                {
-                    // 跨网时手机对象是过期的，HTTP 超时/拒绝/取消都属预期 → 继续云端兜底
-                    Log($"[推送帧] 局域网投递异常，改走云端兜底 id={c.Id}：{ex.GetType().Name}: {ex.Message}");
-                }
-                finally
-                {
-                    _deliverGate.Release();
-                }
-            }
-            else
-            {
-                // 锁忙：跨网时**没有**轮询可兜底，必须继续尝试云端（云端路径自己抢锁重试）
-                Log($"[推送帧] 局域网投递等锁超时，直接尝试云端 id={c.Id}");
-            }
-        }
-        else
-        {
-            Log($"[推送帧] 未发现手机，改走云端取件 id={c.Id} shareIds={shareIds.Length}");
+            return;
         }
 
-        // ===== ② 云端兜底（跨网主路径，也是局域网失败后的兜底） =====
-        if (shareIds.Length > 0)
-        {
-            if (await DeliverFromCloudWithGateAsync(shareIds, c.FileNames, c.Id))
-            {
-                // 跨网时没有可回连的手机对象，无法 ack；手机端该帧自然过期，
-                // 不影响投递结果（文件已经落到电脑上）。
-                Log($"[推送帧] 云端取件完成 id={c.Id}");
-                return;
-            }
-            Log($"[推送帧] 云端取件失败 id={c.Id} shareIds={shareIds.Length}");
-        }
-        else
-        {
-            // 老版本手机不带 shareId：只能靠局域网，跨网无解
-            Log($"[推送帧] 帧内无云端凭据（手机版本过旧？）id={c.Id}");
-        }
-
-        // ===== ③ 两路都没成功：交回轮询 =====
+        // 两路都没成功：交回轮询。
         // 同网时轮询能接手；跨网时轮询同样打不到手机，只能等用户重发或重扫配对。
         UnmarkClipApplied(c.Id);
-        Log($"[推送帧] 文件投递未完成，交回轮询 id={c.Id} names={c.FileNames.Length}");
+        Log($"[推送帧] 文件投递未完成，交回轮询 id={c.Id} names={c.FileNames.Length} shareIds={(c.FileIds?.Length ?? 0)}");
+    }
+
+    /// <summary>
+    /// 局域网通道：回连手机 HTTP 取文件（同网快路径）。
+    ///
+    /// 超时策略（2026-12-06 实测调优）：
+    ///   · 帧里带 shareId（有云端兜底）→ 最多 5 秒。不可达时实测默认超时会白等 21 秒；
+    ///   · 手机未被 mDNS 发现 → 2.5 秒快速试探；
+    ///   · 确实被发现且无云端凭据 → 用默认超时（只能靠局域网）。
+    /// </summary>
+    private async Task<bool> DeliverViaLanAsync(RelayClip c, CancellationToken ct)
+    {
+        var phone = ResolvePhone();
+        if (phone is null)
+        {
+            Log($"[推送帧] 未发现手机，跳过局域网 id={c.Id}");
+            return false;
+        }
+        var shareIds = c.FileIds ?? Array.Empty<string>();
+        var freshlyDiscovered = _discovery.Current is not null;
+        var lanTimeoutMs = shareIds.Length > 0 ? 5000 : (freshlyDiscovered ? 0 : 2500);
+        if (!freshlyDiscovered)
+        {
+            Log($"[推送帧] 手机未被 mDNS 发现（疑似跨网），局域网仅快速试探 {lanTimeoutMs}ms id={c.Id}");
+        }
+        if (!await _deliverGate.WaitAsync(TimeSpan.FromSeconds(8), ct))
+        {
+            Log($"[推送帧] 局域网投递等锁超时，交给下一个通道 id={c.Id}");
+            return false;
+        }
+        CancellationTokenSource? lanCts = null;
+        try
+        {
+            lanCts = lanTimeoutMs > 0 ? new CancellationTokenSource(lanTimeoutMs) : null;
+            var token = lanCts is null ? ct : lanCts.Token;
+            Log($"[推送帧] 开始局域网投递 id={c.Id} count={c.FileNames.Length} names=[{string.Join(",", c.FileNames)}]");
+            var lanOk = await DeliverFilesAsync(phone, c.FileNames, token);
+            if (!lanOk)
+            {
+                return false;
+            }
+            await _phone.AckClipAsync(phone, c.Id);
+            Log($"[推送帧] 文件投递完成（局域网）id={c.Id}");
+            return true;
+        }
+        finally
+        {
+            lanCts?.Dispose();
+            _deliverGate.Release();
+        }
+    }
+
+    /// <summary>云端通道：凭手机上传时创建的 shareId 匿名取件（跨网主路径，也是 iOS 后台唯一可行路径）。</summary>
+    private async Task<bool> DeliverViaCloudAsync(RelayClip c, CancellationToken ct)
+    {
+        var shareIds = c.FileIds ?? Array.Empty<string>();
+        if (shareIds.Length == 0)
+        {
+            Log($"[推送帧] 帧内无云端凭据（手机版本过旧或未登录？）id={c.Id}");
+            return false;
+        }
+        return await DeliverFromCloudWithGateAsync(shareIds, c.FileNames, c.Id);
+    }
+
+    /// <summary>局域网通道适配器（把 TrayContext 的内部能力暴露成 IFileSource）</summary>
+    private sealed class LanFileSource : IFileSource
+    {
+        private readonly TrayContext _owner;
+
+        public LanFileSource(TrayContext owner)
+        {
+            _owner = owner;
+        }
+
+        public string Name => "lan";
+
+        public Task<bool> TryDeliverAsync(RelayClip clip, CancellationToken ct)
+            => _owner.DeliverViaLanAsync(clip, ct);
+    }
+
+    /// <summary>云端通道适配器</summary>
+    private sealed class CloudFileSource : IFileSource
+    {
+        private readonly TrayContext _owner;
+
+        public CloudFileSource(TrayContext owner)
+        {
+            _owner = owner;
+        }
+
+        public string Name => "cloud";
+
+        public Task<bool> TryDeliverAsync(RelayClip clip, CancellationToken ct)
+            => _owner.DeliverViaCloudAsync(clip, ct);
     }
 
     /// <summary>

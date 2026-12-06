@@ -74,6 +74,24 @@ internal static class MouseProtocol
 
     // ---- 角色值（连接参数 ?role=）----
     /// <summary>电脑托盘</summary>
+    // ---- 协议版本与能力协商（2026-12-06 多平台铺路）----
+    //
+    // 目的：同一份托盘要服务鸿蒙/Android/iOS/网页等多个客户端，
+    // 而各平台能力并不一致（iOS 后台不能提供局域网 HTTP 服务）。
+    // 客户端在 hello 帧里声明 {v, platform, caps}，托盘据此选择传输路径，
+    // 而不是靠「猜」——这样新增平台不需要改托盘的判断逻辑。
+    public const string FieldVersion = "v";
+    public const string FieldPlatform = "platform";
+    public const string FieldCaps = "caps";
+    /// <summary>当前协议版本。客户端低于此版本仍可工作，但托盘按最小能力集处理。</summary>
+    public const int ProtocolVersion = 2;
+    /// <summary>能力：能提供局域网 HTTP 服务（鸿蒙/Android 前台、iOS 前台）</summary>
+    public const string CapLanHttp = "lan-http";
+    /// <summary>能力：能把文件上传到云端并给出分享 id（跨网投递的前提）</summary>
+    public const string CapCloudShare = "cloud-share";
+    /// <summary>能力：能维持长连中继（几乎所有平台都有）</summary>
+    public const string CapRelay = "relay";
+
     public const string RolePc = "pc";
     /// <summary>手机 App</summary>
     public const string RolePhone = "phone";

@@ -8,7 +8,7 @@ namespace PengchuanTray;
 /// <summary>
 /// 自定义组播通告监听器（方案 A，手机端 LanAnnouncer 的对端）。
 ///
-/// 为什么需要它：系统 mDNS 把 _nfcshare._tcp 登记在 5353，而 Windows 上该端口
+/// 为什么需要它：系统 mDNS 把 _tiechuan._tcp 登记在 5353，而 Windows 上该端口
 /// 常被系统 mDNS 服务或浏览器（本机实测为 msedge 的局域网发现）**排他占用**，
 /// 我们抢不到端口就完全发现不了手机，症状是「碰了标签但电脑毫无反应」且时好时坏。
 /// 手机端现在会额外向自定义组播地址周期通告，这里监听该地址即可完全绕开端口竞争。
@@ -178,7 +178,7 @@ public sealed class LanListener : IDisposable
 /// <summary>
 /// 手机端组播通告的载荷。
 ///
-/// 协议：{"v":"v1","port":8080,"token":"&lt;32位十六进制&gt;","name":"nfcshare"}
+/// 协议：{"v":"v1","port":8080,"token":"&lt;32位十六进制&gt;","name":"tiechuan"}
 /// token 明文传递——与现有 mDNS TXT 同等安全等级（局域网本就是共享广播域，
 /// 且令牌每次启动重新生成）。这是与用户确认过的选项 1。
 /// </summary>

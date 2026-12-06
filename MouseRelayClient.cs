@@ -31,6 +31,27 @@ public sealed class MouseRelayClient : IDisposable
     private Task? _loop;
     private int _connected; // 0/1，Interlocked 判在线，供 SendPref 决定是否排队重发
 
+    /// <summary>对端（手机）在 hello 里声明的平台标识，如 harmony/ios/android/web</summary>
+    public string PeerPlatform { get; private set; } = string.Empty;
+    /// <summary>对端协议版本；低于 MouseProtocol.ProtocolVersion 时按最小能力集处理</summary>
+    public int PeerVersion { get; private set; } = 1;
+    /// <summary>对端声明的能力集合（MouseProtocol.Cap*）</summary>
+    public string[] PeerCapabilities { get; private set; } = Array.Empty<string>();
+
+    /// <summary>对端是否声明了某项能力（用于选择传输路径）</summary>
+    public bool PeerHasCapability(string capability)
+    {
+        var caps = PeerCapabilities;
+        for (var i = 0; i < caps.Length; i++)
+        {
+            if (string.Equals(caps[i], capability, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// <summary>中继连上后的回调：托盘据此立刻按当前发现状态发一次 pref</summary>
     public Action? OnConnected { get; set; }
 
@@ -310,6 +331,36 @@ public sealed class MouseRelayClient : IDisposable
                 // 手机刚连上：立即按当前 mDNS 发现状态强制回一次偏好。
                 // 这修复了「电脑先连上、pref 早已发完，手机后连上收不到」的时序缺陷——
                 // 跨网时手机会一直停在默认通道，指令全丢（真机实测）。
+                //
+                // 同时记录对端声明的平台与能力（2026-12-06 多平台铺路）：
+                // 托盘后续据此选传输路径，例如 iOS 没有 lan-http 能力时直接走云端，
+                // 不再靠「试一遍局域网再失败」浪费时间。
+                var peerPlatform = root.TryGetProperty(MouseProtocol.FieldPlatform, out var platEl)
+                    && platEl.ValueKind == JsonValueKind.String
+                    ? platEl.GetString() ?? string.Empty
+                    : string.Empty;
+                var peerVersion = root.TryGetProperty(MouseProtocol.FieldVersion, out var verEl)
+                    && verEl.ValueKind == JsonValueKind.Number
+                    ? verEl.GetInt32()
+                    : 1;
+                var caps = new List<string>();
+                if (root.TryGetProperty(MouseProtocol.FieldCaps, out var capsEl)
+                    && capsEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var one in capsEl.EnumerateArray())
+                    {
+                        if (one.ValueKind == JsonValueKind.String)
+                        {
+                            var s = one.GetString();
+                            if (!string.IsNullOrWhiteSpace(s)) { caps.Add(s!); }
+                        }
+                    }
+                }
+                PeerPlatform = peerPlatform;
+                PeerVersion = peerVersion;
+                PeerCapabilities = caps.ToArray();
+                _log($"[中继] 手机上线 platform={(peerPlatform.Length > 0 ? peerPlatform : "(未声明)")} "
+                    + $"v={peerVersion} caps=[{string.Join(",", caps)}]");
                 OnPhoneOnline?.Invoke();
                 return;
             }

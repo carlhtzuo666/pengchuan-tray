@@ -10,10 +10,10 @@ public sealed record DiscoveredPhone(string Host, int Port, string Token, string
 }
 
 /// <summary>
-/// mDNS 发现手机（服务类型 <c>_nfcshare._tcp.local</c>）。
+/// mDNS 发现手机（服务类型 <c>_tiechuan._tcp.local</c>）。
 ///
 /// 手机端广播约定（HarmonyOS <c>MdnsAdvertiser</c>）：
-///   · 服务名：<c>nfcshare-&lt;token&gt;</c>
+///   · 服务名：<c>tiechuan-&lt;token&gt;</c>
 ///   · TXT：<c>pcId=&lt;token&gt;</c>、<c>v=v1</c>、<c>path=/</c>
 ///   · 端口：手机本地 HTTP 服务端口（默认 8080）
 ///
@@ -23,8 +23,8 @@ public sealed class PhoneDiscovery : IDisposable
 {
     // 跨端事实：与手机端 MdnsAdvertiser.ets 的 SERVICE_TYPE 必须一致，
     // 权威对照表见 D:\tools\harness-personal\pengchuan-relay\README.md「局域网发现协议」。
-    private const string ServiceType = "_nfcshare._tcp.local";
-    private const string InstancePrefix = "nfcshare-";
+    private const string ServiceType = "_tiechuan._tcp.local";
+    private const string InstancePrefix = "tiechuan-";
 
     private sealed class InstanceState
     {
@@ -364,7 +364,7 @@ public sealed class PhoneDiscovery : IDisposable
             var json = await response.Content.ReadAsStringAsync(ct);
             using var doc = System.Text.Json.JsonDocument.Parse(json);
             var root = doc.RootElement;
-            if (!root.TryGetProperty("app", out var app) || app.GetString() != "nfcshare")
+            if (!root.TryGetProperty("app", out var app) || app.GetString() != "tiechuan")
             {
                 return null;
             }
@@ -447,7 +447,7 @@ public sealed class PhoneDiscovery : IDisposable
             foreach (var record in records)
             {
                 if (record.Type == MdnsClient.TypePtr &&
-                    record.Name.IndexOf("_nfcshare._tcp", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    record.Name.IndexOf("_tiechuan._tcp", StringComparison.OrdinalIgnoreCase) >= 0 &&
                     !string.IsNullOrEmpty(record.Target))
                 {
                     var instance = record.Target!;
