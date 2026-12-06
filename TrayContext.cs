@@ -31,11 +31,15 @@ public sealed class TrayContext : ApplicationContext
 
     /// <summary>
     /// 等待「分享就绪」的最长时间（毫秒）。方案③ 下手机先发帧、后建分享，
-    /// 托盘需要短间隔轮询 shareResolve 直到记录出现。
-    /// 8 秒覆盖「手机上传几 MB 文件 + 两次云函数往返」的常见区间；
-    /// 超过则判失败（避免用户无限等待）。
+    /// 托盘轮询 shareResolve 直到记录出现。
+    ///
+    /// 2026-12-06 实测修正：原设 8 秒，但相机原图/PDF 往往 3~8 MB，
+    /// 热点上行（约 1 Mbps）需要 25~60 秒，8 秒必然误判失败
+    /// （日志表现为「尝试=18次 SHARE_NOT_FOUND」然后整条投递失败）。
+    /// 改为 45 秒，并配合退避轮询（见 DeliverFromCloudAsync），
+    /// 既覆盖大文件又不至于把服务端限频打爆。
     /// </summary>
-    private const int CloudPendingWaitMs = 8000;
+    private const int CloudPendingWaitMs = 45000;
 
     /// <summary>
     /// 云端取件页的实际打开地址。
@@ -1367,6 +1371,8 @@ public sealed class TrayContext : ApplicationContext
         // 两路都没成功：交回轮询。
         // 同网时轮询能接手；跨网时轮询同样打不到手机，只能等用户重发或重扫配对。
         UnmarkClipApplied(c.Id);
+        // 明确告知失败：否则用户只看到「正在接收」气泡后再无下文，更困惑
+        Notify("文件接收失败", "云端上传未完成或网络中断，请在手机上重新发送");
         Log($"[推送帧] 文件投递未完成，交回轮询 id={c.Id} names={c.FileNames.Length} shareIds={(c.FileIds?.Length ?? 0)}");
     }
 
@@ -1534,6 +1540,13 @@ public sealed class TrayContext : ApplicationContext
             index++;
             // 分段计时（2026-12-06 延迟优化）：解析与下载是两段独立网络往返，
             // 分开打点才能判断该优化哪一段（解析慢=云函数冷启动；下载慢=带宽）。
+            // 即时反馈（2026-12-06）：跨网大文件要等手机把文件传上云（几 MB 在热点上
+            // 可能 20~60 秒）。这段时间电脑端如果毫无动静，用户会以为失败了。
+            // 收到帧就先弹一次气泡，明确告知「正在接收、云端上传中」。
+            if (index == 1)
+            {
+                Notify($"正在接收 {shareIds.Length} 个文件", "云端上传中，完成后会自动送达…");
+            }
             var resolveStart = System.Diagnostics.Stopwatch.GetTimestamp();
             // 方案③（2026-12-06）：手机「先发帧、后建分享」，托盘收到帧时分享记录
             // 可能还不存在（SHARE_NOT_FOUND / FILE_NOT_FOUND）。这类错误是暂时性的，
@@ -1557,8 +1570,12 @@ public sealed class TrayContext : ApplicationContext
                 {
                     break;
                 }
-                // 250ms 一探：手机上传通常 0.3~3 秒，这个粒度既及时又不打爆服务端限频
-                await Task.Delay(250);
+                // 退避轮询：前 5 秒用 250ms（小文件很快就好），之后逐步拉长到 2 秒。
+                // 为什么不能一直 250ms：服务端对 resolve 限频 120 次/分钟，
+                // 45 秒 × 250ms = 180 次会被限频，反而更慢。
+                var waitedMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(resolveStart).TotalMilliseconds;
+                var waitMs = waitedMs < 5000 ? 250 : (waitedMs < 15000 ? 600 : 1500);
+                await Task.Delay(waitMs);
             }
             var resolveMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(resolveStart).TotalMilliseconds;
             if (picked is null)
