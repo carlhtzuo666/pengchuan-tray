@@ -356,6 +356,9 @@ public sealed class MouseRelayClient : IDisposable
             {
                 // 收到就留痕：排查「手机说发了、电脑说没收到」时必须能区分
                 // 「帧没到」与「到了但解析/处理失败」（2026-11-29）。
+                // 同时打印 fileIds：跨网时它决定了能否走云端兜底——
+                // 为空说明手机没生成分享记录（多为未登录或上传失败），
+                // 这时文件只能走局域网，跨网必然失败（2026-12-06 实测定位用）。
                 var clip = ParseRelayClip(root);
                 if (clip is null)
                 {
@@ -367,7 +370,8 @@ public sealed class MouseRelayClient : IDisposable
                     _log($"[中继] 收到 clip 帧但无处理回调，丢弃 id={clip.Id}");
                     return;
                 }
-                _log($"[中继] 收到 clip 帧 id={clip.Id} fileDeliver={clip.FileDeliver}");
+                _log($"[中继] 收到 clip 帧 id={clip.Id} fileDeliver={clip.FileDeliver} "
+                    + $"fileIds={(clip.FileIds is null ? 0 : clip.FileIds.Length)}");
                 OnClip.Invoke(clip);
                 return;
             }

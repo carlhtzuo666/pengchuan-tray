@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -211,6 +213,18 @@ public sealed class AppSettings
                         loaded.RealtimeSync = true;
                         loaded.Save();
                     }
+                    // v6 迁移（2026-12-06 跨网静默失效根因）：
+                    // 房间号原本是「首次运行随机生成 + 只存在包数据目录」。
+                    // MSIX 换包身份/重装/换数据目录后 pcQrId 会重新随机，
+                    // 而手机保存的是上次扫码时的房间号 → 两端房间不一致，
+                    // 跨网时手机入错房间，电脑一个字节都收不到（同网走局域网所以看不出来）。
+                    // 改为从 Windows MachineGuid 确定性派生：同一台机器重装也保持不变。
+                    if (loaded.SettingsVersion < 6)
+                    {
+                        loaded.SettingsVersion = 6;
+                        loaded.PcQrId = DeriveStableQrId();
+                        loaded.Save();
+                    }
                     return loaded;
                 }
             }
@@ -221,6 +235,49 @@ public sealed class AppSettings
         }
         // 首次运行：直接使用 v3 默认值（自动打开网页 + 自动收文件 + 首次启动时注册开机自启）
         return new AppSettings { SettingsVersion = 3 };
+    }
+
+    /// <summary>
+    /// 从 Windows MachineGuid 确定性派生房间号（2026-12-06）。
+    ///
+    /// 为什么需要：房间号原本「首次运行随机生成 + 只存在包数据目录」，
+    /// MSIX 换包身份/重装/换数据目录后会重新随机，而手机保存的是上次扫码的房间号，
+    /// 两端房间不一致 → 跨网时手机入错房间，电脑一帧都收不到（同网走局域网看不出）。
+    ///
+    /// 格式与旧值保持一致：pc_&lt;8 位&gt;_&lt;16 位&gt;，长度校验不受影响。
+    /// 读不到 MachineGuid（极端情况）时退回随机，保证功能不阻塞。
+    /// 安全说明：MachineGuid 本机可读，因此房间号对「已取得本机访问权」的人是可推算的；
+    /// 但此时对方已具备更高权限，且中继只做同房间转发，风险可接受。
+    /// </summary>
+    public static string DeriveStableQrId()
+    {
+        try
+        {
+            var machineGuid = ReadMachineGuid();
+            if (!string.IsNullOrWhiteSpace(machineGuid))
+            {
+                var seed = machineGuid.Trim().ToLowerInvariant() + "|tiechuan-room-v1";
+                var hash = SHA256.HashData(Encoding.UTF8.GetBytes(seed));
+                var hex = Convert.ToHexString(hash).ToLowerInvariant();
+                return $"pc_{hex[..8]}_{hex[8..24]}";
+            }
+        }
+        catch
+        {
+            // 读取失败退回随机，不让房间号成为启动阻塞点
+        }
+        var random = Guid.NewGuid().ToString("N");
+        return $"pc_{random[..8]}_{random[8..24]}";
+    }
+
+    /// <summary>读 HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid（64 位视图，避免 WOW64 重定向）</summary>
+    private static string ReadMachineGuid()
+    {
+        using var key = Microsoft.Win32.RegistryKey.OpenBaseKey(
+            Microsoft.Win32.RegistryHive.LocalMachine,
+            Microsoft.Win32.RegistryView.Registry64);
+        using var sub = key.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography");
+        return sub?.GetValue("MachineGuid") as string ?? string.Empty;
     }
 
     public void Save()

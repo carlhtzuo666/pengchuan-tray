@@ -1049,25 +1049,25 @@ public sealed class TrayContext : ApplicationContext
     /// 失败降级：微信 PC、普通网页 &lt;input type=file&gt; 不接受粘贴文件，
     /// 此时在资源管理器里选中文件，让用户手动拖入——这是唯一稳妥的手动方式。
     /// </summary>
-    private async Task DeliverFilesAsync(DiscoveredPhone phone, string[] clipFileNames)
+    private async Task<bool> DeliverFilesAsync(DiscoveredPhone phone, string[] clipFileNames, CancellationToken ct = default)
     {
         if (!FileInjector.IsSupported)
         {
-            return;
+            return false;
         }
         IReadOnlyList<RemoteFile> all;
         try
         {
-            all = await _phone.ListOutboxAsync(phone);
+            all = await _phone.ListOutboxAsync(phone, ct);
         }
         catch
         {
-            // 列发件箱失败：手机可能刚切后台，交给下一轮
-            return;
+            // 列发件箱失败：手机可能刚切后台（或已跨网不可达），交给调用方兜底云端
+            return false;
         }
         if (all.Count == 0)
         {
-            return;
+            return true;
         }
         // 精确投递：手机端会把本次选中的文件名列表一起下发，只投这些文件。
         // 旧版手机不下发列表时（clipFileNames 为空）才回退到「最近修改的几个」。
@@ -1103,7 +1103,7 @@ public sealed class TrayContext : ApplicationContext
         {
             try
             {
-                var path = await _phone.DownloadAsync(phone, f, folder);
+                var path = await _phone.DownloadAsync(phone, f, folder, null, ct);
                 _received.Add(f.DedupKey);
                 saved.Add(path);
             }
@@ -1114,7 +1114,7 @@ public sealed class TrayContext : ApplicationContext
         }
         if (saved.Count == 0)
         {
-            return;
+            return false;
         }
         var target = TextInjector.DescribeForegroundWindow();
         var pasted = FileInjector.PasteFiles(saved.ToArray());
@@ -1130,6 +1130,7 @@ public sealed class TrayContext : ApplicationContext
             Notify($"已下载 {saved.Count} 个文件", "目标输入框不支持粘贴文件，请在资源管理器中拖入");
             Log($"文件投递 count={saved.Count} 粘贴失败已降级 target=[{target}]");
         }
+        return true;
     }
 
     /// <summary>
@@ -1333,70 +1334,126 @@ public sealed class TrayContext : ApplicationContext
         {
             Log("[推送帧] 本机不支持文件粘贴，仅下载到下载目录");
         }
+        var shareIds = c.FileIds ?? Array.Empty<string>();
         var phone = ResolvePhone();
-        if (phone is null)
+
+        // ===== ① 先试局域网（证明手机真的可达时才用） =====
+        //
+        // ⚠️ 关键陷阱（2026-12-06 用户实测「跨网文字能传、文件传不过去」的根因）：
+        // ResolvePhone() 命中 _lastKnownPhone 兜底，跨网时**仍会返回过期的手机对象**
+        // （那个兜底本来是为「手机切后台但 HTTP 还活着」设计的）。
+        // 旧代码因此走局域网分支 → HTTP 打不到旧 IP → 「交回轮询」→ 轮询打的是同一个
+        // 不可达 IP → 文件永久丢失。
+        // 正确做法：局域网只是**优先尝试**，失败必须继续走云端，不能直接放弃。
+        if (phone is not null)
         {
-            // 跨网兜底（2026-12-05）：手机与电脑连不同 Wi-Fi/热点时局域网必然到不了，
-            // 但帧里带了云端分享 id（手机上传时创建），凭它匿名换直链即可取到文件。
-            // 这条路只要中继通就成立——中继本来就是文字通道，现在文件也能走了。
-            if (c.FileIds is { Length: > 0 } shareIds)
+            // 「当前真发现」与「兜底记忆」必须分开对待（2026-12-06）：
+            // _discovery.Current 为 null 说明 mDNS 此刻没扫到手机，
+            // 而 _lastKnownPhone 只是上次同网的对象。
+            // 跨网时正是这个状态——若仍按默认 HTTP 超时去试局域网，
+            // 实测会白等约 35 秒（09:47:58 帧 → 09:48:33 TaskCanceledException），
+            // 用户看到的就是「点了没反应」。因此未真发现时给一个短超时快速失败，
+            // 立刻落到云端兜底。
+            var freshlyDiscovered = _discovery.Current is not null;
+            // 有云端兜底（帧里带 shareId）时**不必死等**局域网：
+            // 实测不可达时默认超时会白等 21 秒（14:26:02 → 14:26:23），
+            // 用户体感就是「点了没反应」。5 秒足够本网建立连接+列目录，
+            // 超时立刻转云端，体感从 21 秒降到约 6 秒。
+            var lanTimeoutMs = shareIds.Length > 0 ? 5000 : (freshlyDiscovered ? 0 : 2500);
+            if (!freshlyDiscovered)
             {
-                Log($"[推送帧] 未发现手机，改走云端取件 id={c.Id} shareIds={shareIds.Length}");
-                if (!await _deliverGate.WaitAsync(TimeSpan.FromSeconds(8)))
-                {
-                    Log($"[推送帧] 云端取件等待投递锁超时 id={c.Id}");
-                    return;
-                }
+                Log($"[推送帧] 手机未被 mDNS 发现（疑似跨网），局域网仅快速试探 {lanTimeoutMs}ms id={c.Id}");
+            }
+            if (await _deliverGate.WaitAsync(TimeSpan.FromSeconds(8)))
+            {
+                var lanOk = false;
+                using var lanCts = lanTimeoutMs > 0 ? new CancellationTokenSource(lanTimeoutMs) : null;
                 try
                 {
-                    var cloudOk = await DeliverFromCloudAsync(shareIds, c.FileNames);
-                    if (cloudOk)
+                    Log($"[推送帧] 开始局域网投递 id={c.Id} count={c.FileNames.Length} names=[{string.Join(",", c.FileNames)}]");
+                    lanOk = await DeliverFilesAsync(phone, c.FileNames, lanCts?.Token ?? CancellationToken.None);
+                    if (lanOk)
                     {
-                        // 跨网时没有手机连接对象，无法回连 ack；手机端该帧会自然过期，
-                        // 不影响投递结果（文件已经落到电脑上）。
-                        Log($"[推送帧] 云端取件完成 id={c.Id}");
+                        await _phone.AckClipAsync(phone, c.Id);
+                        Log($"[推送帧] 文件投递完成（局域网）id={c.Id}");
+                        return;
                     }
-                    else
-                    {
-                        UnmarkClipApplied(c.Id);
-                        Log($"[推送帧] 云端取件失败，交回轮询 id={c.Id}");
-                    }
+                    Log($"[推送帧] 局域网未取到文件，改走云端兜底 id={c.Id} shareIds={shareIds.Length}");
+                }
+                catch (Exception ex)
+                {
+                    // 跨网时手机对象是过期的，HTTP 超时/拒绝/取消都属预期 → 继续云端兜底
+                    Log($"[推送帧] 局域网投递异常，改走云端兜底 id={c.Id}：{ex.GetType().Name}: {ex.Message}");
                 }
                 finally
                 {
                     _deliverGate.Release();
                 }
+            }
+            else
+            {
+                // 锁忙：跨网时**没有**轮询可兜底，必须继续尝试云端（云端路径自己抢锁重试）
+                Log($"[推送帧] 局域网投递等锁超时，直接尝试云端 id={c.Id}");
+            }
+        }
+        else
+        {
+            Log($"[推送帧] 未发现手机，改走云端取件 id={c.Id} shareIds={shareIds.Length}");
+        }
+
+        // ===== ② 云端兜底（跨网主路径，也是局域网失败后的兜底） =====
+        if (shareIds.Length > 0)
+        {
+            if (await DeliverFromCloudWithGateAsync(shareIds, c.FileNames, c.Id))
+            {
+                // 跨网时没有可回连的手机对象，无法 ack；手机端该帧自然过期，
+                // 不影响投递结果（文件已经落到电脑上）。
+                Log($"[推送帧] 云端取件完成 id={c.Id}");
                 return;
             }
-            // 老版本手机不带 shareId：交回轮询路径（撤销登记，让它有机会接手）
-            UnmarkClipApplied(c.Id);
-            Log($"[推送帧] 文件投递暂缓（未发现手机，且帧内无云端凭据）id={c.Id} names={c.FileNames.Length}");
-            return;
+            Log($"[推送帧] 云端取件失败 id={c.Id} shareIds={shareIds.Length}");
         }
-        // 与轮询路径互斥：同一批文件不能被粘贴两次
-        if (!await _deliverGate.WaitAsync(TimeSpan.FromSeconds(8)))
+        else
         {
-            UnmarkClipApplied(c.Id);
-            Log($"[推送帧] 投递锁忙，交回轮询 id={c.Id}");
-            return;
+            // 老版本手机不带 shareId：只能靠局域网，跨网无解
+            Log($"[推送帧] 帧内无云端凭据（手机版本过旧？）id={c.Id}");
         }
-        try
+
+        // ===== ③ 两路都没成功：交回轮询 =====
+        // 同网时轮询能接手；跨网时轮询同样打不到手机，只能等用户重发或重扫配对。
+        UnmarkClipApplied(c.Id);
+        Log($"[推送帧] 文件投递未完成，交回轮询 id={c.Id} names={c.FileNames.Length}");
+    }
+
+    /// <summary>
+    /// 抢投递锁后执行云端取件，锁忙则重试（2026-12-06）。
+    ///
+    /// 为什么不能「锁忙就放弃」：跨网时手机实时输入会让「文字轮询」长时间占用投递锁，
+    /// 而跨网没有局域网轮询可以兜底——一旦丢弃这条帧，文件就永久丢了
+    /// （用户实测「跨网文字能传、文件卡住」正是这个原因）。
+    /// 因此这里最多重试 6 次、每次等锁 5 秒，总约 30 秒窗口。
+    /// </summary>
+    private async Task<bool> DeliverFromCloudWithGateAsync(string[] shareIds, string[] expectedNames, long clipId)
+    {
+        const int maxAttempts = 6;
+        for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {
-            Log($"[推送帧] 开始投递文件 id={c.Id} count={c.FileNames.Length} names=[{string.Join(",", c.FileNames)}]");
-            await DeliverFilesAsync(phone, c.FileNames);
-            await _phone.AckClipAsync(phone, c.Id);
-            Log($"[推送帧] 文件投递完成 id={c.Id}");
+            if (await _deliverGate.WaitAsync(TimeSpan.FromSeconds(5)))
+            {
+                try
+                {
+                    Log($"[推送帧] 云端取件开始 id={clipId} shareIds={shareIds.Length} 第{attempt}次");
+                    return await DeliverFromCloudAsync(shareIds, expectedNames);
+                }
+                finally
+                {
+                    _deliverGate.Release();
+                }
+            }
+            Log($"[推送帧] 云端取件等锁超时 id={clipId} 第{attempt}/{maxAttempts}次，稍后重试");
+            await Task.Delay(1500);
         }
-        catch (Exception ex)
-        {
-            Log($"[推送帧] 文件投递失败 id={c.Id}：{ex.GetType().Name}: {ex.Message}");
-            // 失败不撤销登记：避免轮询立即重试造成同一文件反复粘贴，
-            // 用户可在「接收文件」页或下载目录确认，必要时重新发送。
-        }
-        finally
-        {
-            _deliverGate.Release();
-        }
+        return false;
     }
 
     /// <summary>
@@ -1754,8 +1811,9 @@ public sealed class TrayContext : ApplicationContext
         {
             return _settings.PcQrId;
         }
-        var random = Guid.NewGuid().ToString("N");
-        _settings.PcQrId = $"pc_{random[..8]}_{random[8..24]}";
+        // 首次生成也走确定性派生：同一台机器重装/换包身份后房间号不变，
+        // 否则手机会一直入旧房间（2026-12-06 跨网静默失效根因，见 v6 迁移注释）。
+        _settings.PcQrId = AppSettings.DeriveStableQrId();
         _settings.Save();
         return _settings.PcQrId;
     }
