@@ -51,18 +51,24 @@ public sealed class FileSourceChain
     /// <summary>依次尝试各通道；任一成功即返回 true。全部失败返回 false。</summary>
     public async Task<bool> DeliverAsync(RelayClip clip, CancellationToken ct)
     {
+        // 端到端耗时埋点（2026-12-06 延迟优化）：用户反馈跨网图片要 5-6 秒，
+        // 必须能一眼看出时间花在哪一段（局域网白等 / 云端解析 / 下载）。
+        var chainStart = System.Diagnostics.Stopwatch.GetTimestamp();
         foreach (var source in _sources)
         {
             ct.ThrowIfCancellationRequested();
+            var oneStart = System.Diagnostics.Stopwatch.GetTimestamp();
             try
             {
                 _log($"[投递通道] 尝试 {source.Name} id={clip.Id}");
                 if (await source.TryDeliverAsync(clip, ct))
                 {
-                    _log($"[投递通道] {source.Name} 成功 id={clip.Id}");
+                    var totalMs = ElapsedMs(chainStart);
+                    _log($"[投递通道] {source.Name} 成功 id={clip.Id} "
+                        + $"本段={ElapsedMs(oneStart)}ms 端到端={totalMs}ms");
                     return true;
                 }
-                _log($"[投递通道] {source.Name} 未取到，换下一个 id={clip.Id}");
+                _log($"[投递通道] {source.Name} 未取到，换下一个 id={clip.Id} 本段={ElapsedMs(oneStart)}ms");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -71,9 +77,15 @@ public sealed class FileSourceChain
             catch (Exception ex)
             {
                 // 单通道失败不应中断整条链（跨网时局域网超时就是常态）
-                _log($"[投递通道] {source.Name} 异常，换下一个 id={clip.Id}：{ex.GetType().Name}: {ex.Message}");
+                _log($"[投递通道] {source.Name} 异常，换下一个 id={clip.Id} "
+                    + $"本段={ElapsedMs(oneStart)}ms：{ex.GetType().Name}: {ex.Message}");
             }
         }
+        _log($"[投递通道] 全部通道失败 id={clip.Id} 端到端={ElapsedMs(chainStart)}ms");
         return false;
     }
+
+    /// <summary>从某个时间戳到现在的毫秒数（Stopwatch 时间戳，避免系统时钟跳变）</summary>
+    private static long ElapsedMs(long sinceTimestamp)
+        => (long)System.Diagnostics.Stopwatch.GetElapsedTime(sinceTimestamp).TotalMilliseconds;
 }

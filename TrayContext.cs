@@ -30,6 +30,14 @@ public sealed class TrayContext : ApplicationContext
     private const int FileDeliverFallbackCount = 3;
 
     /// <summary>
+    /// 等待「分享就绪」的最长时间（毫秒）。方案③ 下手机先发帧、后建分享，
+    /// 托盘需要短间隔轮询 shareResolve 直到记录出现。
+    /// 8 秒覆盖「手机上传几 MB 文件 + 两次云函数往返」的常见区间；
+    /// 超过则判失败（避免用户无限等待）。
+    /// </summary>
+    private const int CloudPendingWaitMs = 8000;
+
+    /// <summary>
     /// 云端取件页的实际打开地址。
     ///
     /// MSIX（Microsoft Store）形态下追加 <c>?from=store</c>：网页检测到该参数会隐藏
@@ -1058,6 +1066,8 @@ public sealed class TrayContext : ApplicationContext
         IReadOnlyList<RemoteFile> all;
         try
         {
+            // ct 只在这里生效：列目录是一次轻量请求，跨网时用它快速失败，
+            // 让投递链立刻转到云端通道（2026-12-06 延迟优化）。
             all = await _phone.ListOutboxAsync(phone, ct);
         }
         catch
@@ -1103,7 +1113,9 @@ public sealed class TrayContext : ApplicationContext
         {
             try
             {
-                var path = await _phone.DownloadAsync(phone, f, folder, null, ct);
+                // 下载用 CancellationToken.None：800ms 只用于「列目录」快速判活，
+                // 同网大文件下载可能远超该时长，不能被它误杀。
+                var path = await _phone.DownloadAsync(phone, f, folder, null, CancellationToken.None);
                 _received.Add(f.DedupKey);
                 saved.Add(path);
             }
@@ -1376,7 +1388,28 @@ public sealed class TrayContext : ApplicationContext
         }
         var shareIds = c.FileIds ?? Array.Empty<string>();
         var freshlyDiscovered = _discovery.Current is not null;
-        var lanTimeoutMs = shareIds.Length > 0 ? 5000 : (freshlyDiscovered ? 0 : 2500);
+
+        // ===== 延迟优化（2026-12-06 用户反馈「跨网图片文件要 5-6 秒」）=====
+        //
+        // 跨网时 mDNS 一定扫不到手机（不同网络），但 _lastKnownPhone 还留着上次同网的对象，
+        // 于是「试局域网」纯粹是白等。实测这 5 秒占了端到端延迟的绝大部分。
+        //
+        // 因此：**没被 mDNS 真发现 + 有云端凭据 → 直接跳过局域网**，立刻走云端。
+        // 代价：极少数「mDNS 失效但局域网其实可达」的场景会走云端（慢一点但不失败）。
+        // 收益：跨网延迟从 ~5-6 秒降到 ~1-2 秒，这是用户可感知的体验差异。
+        if (!freshlyDiscovered && shareIds.Length > 0)
+        {
+            Log($"[推送帧] 手机未被 mDNS 发现且已有云端凭据，跳过局域网直连 id={c.Id}");
+            return false;
+        }
+
+        // 真被发现时才试局域网。2026-12-06 实测：跨网时发现结果有 90 秒 TTL，
+        // 会误判「手机还在」，于是白等 2000ms。这里压到 800ms——
+        // 同网「列目录」只需几十毫秒，800ms 足够；超时就立刻转云端。
+        // 注意：800ms 只约束「列目录」，文件下载本身不受此限制（见 DeliverFilesAsync）。
+        var lanTimeoutMs = freshlyDiscovered
+            ? (shareIds.Length > 0 ? 800 : 0)
+            : 2500;
         if (!freshlyDiscovered)
         {
             Log($"[推送帧] 手机未被 mDNS 发现（疑似跨网），局域网仅快速试探 {lanTimeoutMs}ms id={c.Id}");
@@ -1499,21 +1532,56 @@ public sealed class TrayContext : ApplicationContext
         {
             var name = index < expectedNames.Length ? expectedNames[index] : string.Empty;
             index++;
-            var picked = await _cloudPickup.ResolveAsync(shareId);
+            // 分段计时（2026-12-06 延迟优化）：解析与下载是两段独立网络往返，
+            // 分开打点才能判断该优化哪一段（解析慢=云函数冷启动；下载慢=带宽）。
+            var resolveStart = System.Diagnostics.Stopwatch.GetTimestamp();
+            // 方案③（2026-12-06）：手机「先发帧、后建分享」，托盘收到帧时分享记录
+            // 可能还不存在（SHARE_NOT_FOUND / FILE_NOT_FOUND）。这类错误是暂时性的，
+            // 短间隔重试即可——等待期与手机上传并行，用户感知不到。
+            // 终态错误（已过期/已撤销/非法）不重试，立即失败。
+            CloudPickedFile? picked = null;
+            string lastCode = string.Empty;
+            var resolveDeadline = DateTime.UtcNow.AddMilliseconds(CloudPendingWaitMs);
+            var attempt = 0;
+            while (true)
+            {
+                attempt++;
+                var outcome = await _cloudPickup.ResolveDetailedAsync(shareId);
+                if (outcome.File is not null)
+                {
+                    picked = outcome.File;
+                    break;
+                }
+                lastCode = outcome.Code;
+                if (!outcome.Retryable || DateTime.UtcNow >= resolveDeadline)
+                {
+                    break;
+                }
+                // 250ms 一探：手机上传通常 0.3~3 秒，这个粒度既及时又不打爆服务端限频
+                await Task.Delay(250);
+            }
+            var resolveMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(resolveStart).TotalMilliseconds;
             if (picked is null)
             {
-                Log($"云端取件：shareResolve 失败 shareId={shareId} name={name}");
+                Log($"云端取件：shareResolve 失败 shareId={shareId} name={name} "
+                    + $"code={(lastCode.Length > 0 ? lastCode : "(网络错误)")} 尝试={attempt}次 耗时={resolveMs}ms");
                 continue;
             }
+            if (attempt > 1)
+            {
+                Log($"云端取件：分享已就绪 shareId={shareId} 等待={resolveMs}ms 尝试={attempt}次");
+            }
+            var downloadStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var path = await _cloudPickup.DownloadAsync(picked, _settings.ResolvedDownloadFolder);
+            var downloadMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(downloadStart).TotalMilliseconds;
             if (path is null)
             {
-                Log($"云端取件：下载失败 name={picked.Name}");
+                Log($"云端取件：下载失败 name={picked.Name} 解析={resolveMs}ms 下载={downloadMs}ms");
                 continue;
             }
             _received.Add($"cloud:{shareId}");
             saved.Add(path);
-            Log($"云端取件成功 name={picked.Name} → {path}");
+            Log($"云端取件成功 name={picked.Name} 解析={resolveMs}ms 下载={downloadMs}ms → {path}");
         }
         if (saved.Count == 0)
         {

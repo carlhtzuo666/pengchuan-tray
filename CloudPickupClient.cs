@@ -39,34 +39,51 @@ public sealed class CloudPickupClient
     /// </summary>
     public async Task<CloudPickedFile?> ResolveAsync(string shareId, CancellationToken ct = default)
     {
+        var outcome = await ResolveDetailedAsync(shareId, ct);
+        return outcome.File;
+    }
+
+    /// <summary>
+    /// 带错误分类的解析（2026-12-06 延迟优化配套）。
+    ///
+    /// 为什么需要分类：方案③ 让手机「先发帧、后建分享」，托盘收到帧时分享记录可能还不存在
+    /// （服务端返回 SHARE_NOT_FOUND / FILE_NOT_FOUND）。这类错误是**暂时性**的，
+    /// 应短间隔重试；而「分享已过期/已撤销」是**终态**，重试没有意义。
+    /// </summary>
+    public async Task<CloudResolveOutcome> ResolveDetailedAsync(string shareId, CancellationToken ct = default)
+    {
         if (string.IsNullOrWhiteSpace(shareId))
         {
-            return null;
+            return CloudResolveOutcome.Failed(string.Empty);
         }
         try
         {
             var payload = JsonSerializer.Serialize(new { action = "shareResolve", shareId });
             using var content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json");
             using var response = await Http.PostAsync(_apiUrl, content, ct);
-            if (!response.IsSuccessStatusCode)
-            {
-                return null;
-            }
             var data = await response.Content.ReadFromJsonAsync<JsonElement>(cancellationToken: ct);
-            if (data.ValueKind != JsonValueKind.Object
-                || !data.TryGetProperty("ok", out var okEl)
-                || okEl.ValueKind != JsonValueKind.True)
+            if (data.ValueKind != JsonValueKind.Object)
             {
-                return null;
+                return CloudResolveOutcome.Failed(string.Empty);
+            }
+            var ok = data.TryGetProperty("ok", out var okEl) && okEl.ValueKind == JsonValueKind.True;
+            if (!ok)
+            {
+                var code = data.TryGetProperty("code", out var codeEl) && codeEl.ValueKind == JsonValueKind.String
+                    ? codeEl.GetString() ?? string.Empty
+                    : string.Empty;
+                // 分享/文件尚未就绪：可重试；其它（过期、撤销、非法）不可重试
+                var retryable = code is "SHARE_NOT_FOUND" or "FILE_NOT_FOUND";
+                return new CloudResolveOutcome(null, code, retryable);
             }
             if (!data.TryGetProperty("url", out var urlEl) || urlEl.ValueKind != JsonValueKind.String)
             {
-                return null;
+                return CloudResolveOutcome.Failed(string.Empty);
             }
             var url = urlEl.GetString();
             if (string.IsNullOrWhiteSpace(url))
             {
-                return null;
+                return CloudResolveOutcome.Failed(string.Empty);
             }
             var name = data.TryGetProperty("name", out var nameEl) && nameEl.ValueKind == JsonValueKind.String
                 ? nameEl.GetString() ?? string.Empty
@@ -74,12 +91,12 @@ public sealed class CloudPickupClient
             var size = data.TryGetProperty("size", out var sizeEl) && sizeEl.ValueKind == JsonValueKind.Number
                 ? sizeEl.GetInt64()
                 : 0L;
-            return new CloudPickedFile(url!, name, size);
+            return new CloudResolveOutcome(new CloudPickedFile(url!, name, size), string.Empty, false);
         }
         catch
         {
             // 网络抖动/超时都按「本轮不可用」处理，绝不抛给 UI 线程
-            return null;
+            return CloudResolveOutcome.Failed(string.Empty);
         }
     }
 
@@ -149,3 +166,12 @@ public sealed class CloudPickupClient
 
 /// <summary>云端取件结果：临时直链 + 服务端给的文件名与大小</summary>
 public sealed record CloudPickedFile(string Url, string Name, long Size);
+
+/// <summary>
+/// 解析结果（含错误分类）。Retryable=true 表示「分享/文件还没准备好」，
+/// 调用方应短间隔重试；其余失败属于终态，重试无意义。
+/// </summary>
+public sealed record CloudResolveOutcome(CloudPickedFile? File, string Code, bool Retryable)
+{
+    public static CloudResolveOutcome Failed(string code) => new(null, code, false);
+}
