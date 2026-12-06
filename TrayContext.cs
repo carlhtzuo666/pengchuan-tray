@@ -42,6 +42,12 @@ public sealed class TrayContext : ApplicationContext
     private const int CloudPendingWaitMs = 45000;
 
     /// <summary>
+    /// 跨网等待期间打进目标输入框的占位提示（2026-12-06 用户要求）。
+    /// 文件到达后按长度逐字退格清除，再粘贴文件。
+    /// </summary>
+    private const string CloudUploadingHint = "文件正在上传中，请稍后";
+
+    /// <summary>
     /// 云端取件页的实际打开地址。
     ///
     /// MSIX（Microsoft Store）形态下追加 <c>?from=store</c>：网页检测到该参数会隐藏
@@ -1530,8 +1536,53 @@ public sealed class TrayContext : ApplicationContext
     /// 取回后与局域网路径走同一套落地逻辑（下载目录 + 粘贴到焦点输入框），
     /// 用户完全感知不到走了哪条通道。
     /// </summary>
+    /// <summary>
+    /// 清除「文件正在上传中」占位提示。
+    ///
+    /// 安全约束：只有**焦点窗口与注入时一致**才逐字退格。
+    /// 否则用户可能已经切到别的窗口/别处输入，盲目退格会删掉用户自己的文字
+    /// （宁可留一行提示文字，也不能破坏用户内容）。
+    /// </summary>
+    private void ClearUploadingHint(int length, string injectedTarget)
+    {
+        if (length <= 0)
+        {
+            return;
+        }
+        var now = TextInjector.DescribeForegroundWindow();
+        if (!string.Equals(now, injectedTarget, StringComparison.Ordinal))
+        {
+            Log($"占位提示未清除（焦点已切换 [{injectedTarget}] → [{now}]），保留提示文字");
+            return;
+        }
+        if (TextInjector.PressBackspace(length))
+        {
+            Log($"已清除上传中提示 len={length}");
+        }
+        else
+        {
+            Log($"清除上传中提示失败 len={length}");
+        }
+    }
+
     private async Task<bool> DeliverFromCloudAsync(string[] shareIds, string[] expectedNames)
     {
+        // 上传中占位提示（2026-12-06 用户要求）：
+        // 跨网大文件要等手机把文件传上云（几 MB 在热点上可能 20~60 秒）。
+        // 这段时间在电脑当前输入框里打一行「文件正在上传中，请稍后」，
+        // 用户能明确看到「有东西正在传」，文件到达后自动清除并粘贴。
+        // 只在云端路径注入：局域网只需几十毫秒，占位会闪一下反而难看。
+        var placeholderLen = 0;
+        var placeholderTarget = string.Empty;
+        if (TextInjector.IsSupported && expectedNames.Length > 0)
+        {
+            placeholderTarget = TextInjector.DescribeForegroundWindow();
+            if (TextInjector.TypeText(CloudUploadingHint, 0))
+            {
+                placeholderLen = CloudUploadingHint.Length;
+                Log($"已注入上传中提示 len={placeholderLen} target=[{placeholderTarget}]");
+            }
+        }
         var saved = new List<string>();
         var index = 0;
         foreach (var shareId in shareIds)
@@ -1602,8 +1653,11 @@ public sealed class TrayContext : ApplicationContext
         }
         if (saved.Count == 0)
         {
+            ClearUploadingHint(placeholderLen, placeholderTarget);
             return false;
         }
+        // 粘贴前先清掉占位提示，文件才会落在刚才打提示的位置
+        ClearUploadingHint(placeholderLen, placeholderTarget);
         // 与局域网路径完全一致：粘贴到焦点输入框，失败则定位文件让用户拖入
         var target = TextInjector.DescribeForegroundWindow();
         if (FileInjector.IsSupported && FileInjector.PasteFiles(saved.ToArray()))
