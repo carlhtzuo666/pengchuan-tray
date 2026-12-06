@@ -42,12 +42,6 @@ public sealed class TrayContext : ApplicationContext
     private const int CloudPendingWaitMs = 45000;
 
     /// <summary>
-    /// 跨网等待期间打进目标输入框的占位提示（2026-12-06 用户要求）。
-    /// 文件到达后按长度逐字退格清除，再粘贴文件。
-    /// </summary>
-    private const string CloudUploadingHint = "文件正在上传中，请稍后";
-
-    /// <summary>
     /// 云端取件页的实际打开地址。
     ///
     /// MSIX（Microsoft Store）形态下追加 <c>?from=store</c>：网页检测到该参数会隐藏
@@ -1528,76 +1522,26 @@ public sealed class TrayContext : ApplicationContext
         return false;
     }
 
-    /// <summary>
-    /// 跨网投递：凭手机上传时创建的分享 id 从云端取文件（2026-12-05）。
-    ///
-    /// 为什么不用 download 接口：那个需要登录 token，而托盘没有账号会话；
-    /// shareResolve 是公开取件入口（服务端按设备限频防枚举），正好适配。
-    /// 取回后与局域网路径走同一套落地逻辑（下载目录 + 粘贴到焦点输入框），
-    /// 用户完全感知不到走了哪条通道。
-    /// </summary>
-    /// <summary>
-    /// 清除「文件正在上传中」占位提示。
-    ///
-    /// 安全约束：只有**焦点窗口与注入时一致**才逐字退格。
-    /// 否则用户可能已经切到别的窗口/别处输入，盲目退格会删掉用户自己的文字
-    /// （宁可留一行提示文字，也不能破坏用户内容）。
-    /// </summary>
-    private void ClearUploadingHint(int length, string injectedTarget)
-    {
-        if (length <= 0)
-        {
-            return;
-        }
-        var now = TextInjector.DescribeForegroundWindow();
-        if (!string.Equals(now, injectedTarget, StringComparison.Ordinal))
-        {
-            Log($"占位提示未清除（焦点已切换 [{injectedTarget}] → [{now}]），保留提示文字");
-            return;
-        }
-        if (TextInjector.PressBackspace(length))
-        {
-            Log($"已清除上传中提示 len={length}");
-        }
-        else
-        {
-            Log($"清除上传中提示失败 len={length}");
-        }
-    }
-
     private async Task<bool> DeliverFromCloudAsync(string[] shareIds, string[] expectedNames)
     {
-        // 上传中占位提示（2026-12-06 用户要求）：
-        // 跨网大文件要等手机把文件传上云（几 MB 在热点上可能 20~60 秒）。
-        // 这段时间在电脑当前输入框里打一行「文件正在上传中，请稍后」，
-        // 用户能明确看到「有东西正在传」，文件到达后自动清除并粘贴。
-        // 只在云端路径注入：局域网只需几十毫秒，占位会闪一下反而难看。
-        var placeholderLen = 0;
-        var placeholderTarget = string.Empty;
-        if (TextInjector.IsSupported && expectedNames.Length > 0)
+        // 上传中提示（2026-12-06 用户要求修正）：
+        // 只弹托盘气泡，**绝不往用户输入框里打文字**。
+        // 原因：占位文字会残留在聊天框/输入框里，用户得手动删掉，体验更差；
+        // 而且退格清除有误删用户内容的风险。气泡 4 秒自动消失，足够传达「正在传」。
+        // 即时反馈：跨网大文件要等手机把文件传上云（几 MB 在热点上可能 20~60 秒）。
+        // 这段时间电脑端如果毫无动静，用户会以为失败了。
+        if (shareIds.Length > 0)
         {
-            placeholderTarget = TextInjector.DescribeForegroundWindow();
-            if (TextInjector.TypeText(CloudUploadingHint, 0))
-            {
-                placeholderLen = CloudUploadingHint.Length;
-                Log($"已注入上传中提示 len={placeholderLen} target=[{placeholderTarget}]");
-            }
+            Notify($"正在接收 {shareIds.Length} 个文件", "云端上传中，完成后会自动送达…");
         }
-        var saved = new List<string>();
+
+        // ===== 阶段一：逐个解析（必须串行，因为要等每个分享就绪）=====
+        var ready = new List<(string ShareId, CloudPickedFile File, long ResolveMs)>();
         var index = 0;
         foreach (var shareId in shareIds)
         {
             var name = index < expectedNames.Length ? expectedNames[index] : string.Empty;
             index++;
-            // 分段计时（2026-12-06 延迟优化）：解析与下载是两段独立网络往返，
-            // 分开打点才能判断该优化哪一段（解析慢=云函数冷启动；下载慢=带宽）。
-            // 即时反馈（2026-12-06）：跨网大文件要等手机把文件传上云（几 MB 在热点上
-            // 可能 20~60 秒）。这段时间电脑端如果毫无动静，用户会以为失败了。
-            // 收到帧就先弹一次气泡，明确告知「正在接收、云端上传中」。
-            if (index == 1)
-            {
-                Notify($"正在接收 {shareIds.Length} 个文件", "云端上传中，完成后会自动送达…");
-            }
             var resolveStart = System.Diagnostics.Stopwatch.GetTimestamp();
             // 方案③（2026-12-06）：手机「先发帧、后建分享」，托盘收到帧时分享记录
             // 可能还不存在（SHARE_NOT_FOUND / FILE_NOT_FOUND）。这类错误是暂时性的，
@@ -1621,7 +1565,7 @@ public sealed class TrayContext : ApplicationContext
                 {
                     break;
                 }
-                // 退避轮询：前 5 秒用 250ms（小文件很快就好），之后逐步拉长到 2 秒。
+                // 退避轮询：前 5 秒用 250ms（小文件很快就好），之后逐步拉长。
                 // 为什么不能一直 250ms：服务端对 resolve 限频 120 次/分钟，
                 // 45 秒 × 250ms = 180 次会被限频，反而更慢。
                 var waitedMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(resolveStart).TotalMilliseconds;
@@ -1639,25 +1583,69 @@ public sealed class TrayContext : ApplicationContext
             {
                 Log($"云端取件：分享已就绪 shareId={shareId} 等待={resolveMs}ms 尝试={attempt}次");
             }
+            ready.Add((shareId, picked, resolveMs));
+        }
+
+        // ===== 阶段二：并行下载（2026-12-06）=====
+        //
+        // 为什么要并行：原先逐文件串行下载，每个文件都要付一次「首字节延迟」，
+        // 实测单文件 TTFB 约 300ms，10 张图就白白多花 3 秒。
+        // 下载地址各不相同、互不依赖，可安全并行；限并发 3 避免抢占上行/触发限流。
+        // 结果按原顺序收集，保证粘贴顺序与手机端选择顺序一致。
+        var saved = new List<string>();
+        if (ready.Count > 0)
+        {
+            var paths = new string?[ready.Count];
+            using var limit = new SemaphoreSlim(Math.Min(3, ready.Count));
             var downloadStart = System.Diagnostics.Stopwatch.GetTimestamp();
-            var path = await _cloudPickup.DownloadAsync(picked, _settings.ResolvedDownloadFolder);
-            var downloadMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(downloadStart).TotalMilliseconds;
-            if (path is null)
+            var tasks = new List<Task>(ready.Count);
+            for (var i = 0; i < ready.Count; i++)
             {
-                Log($"云端取件：下载失败 name={picked.Name} 解析={resolveMs}ms 下载={downloadMs}ms");
-                continue;
+                var slot = i;
+                var item = ready[slot];
+                tasks.Add(Task.Run(async () =>
+                {
+                    await limit.WaitAsync();
+                    try
+                    {
+                        var oneStart = System.Diagnostics.Stopwatch.GetTimestamp();
+                        var path = await _cloudPickup.DownloadAsync(item.File, _settings.ResolvedDownloadFolder);
+                        var oneMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(oneStart).TotalMilliseconds;
+                        if (path is null)
+                        {
+                            Log($"云端取件：下载失败 name={item.File.Name} 解析={item.ResolveMs}ms 下载={oneMs}ms");
+                            return;
+                        }
+                        paths[slot] = path;
+                        Log($"云端取件成功 name={item.File.Name} 解析={item.ResolveMs}ms 下载={oneMs}ms → {path}");
+                    }
+                    finally
+                    {
+                        limit.Release();
+                    }
+                }));
             }
-            _received.Add($"cloud:{shareId}");
-            saved.Add(path);
-            Log($"云端取件成功 name={picked.Name} 解析={resolveMs}ms 下载={downloadMs}ms → {path}");
+            await Task.WhenAll(tasks);
+            var totalMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(downloadStart).TotalMilliseconds;
+            if (ready.Count > 1)
+            {
+                Log($"云端取件：{ready.Count} 个文件并行下载完成 总耗时={totalMs}ms");
+            }
+            // 按原顺序收集，失败的跳过
+            for (var i = 0; i < paths.Length; i++)
+            {
+                if (paths[i] is not null)
+                {
+                    _received.Add($"cloud:{ready[i].ShareId}");
+                    saved.Add(paths[i]!);
+                }
+            }
         }
         if (saved.Count == 0)
         {
-            ClearUploadingHint(placeholderLen, placeholderTarget);
             return false;
         }
         // 粘贴前先清掉占位提示，文件才会落在刚才打提示的位置
-        ClearUploadingHint(placeholderLen, placeholderTarget);
         // 与局域网路径完全一致：粘贴到焦点输入框，失败则定位文件让用户拖入
         var target = TextInjector.DescribeForegroundWindow();
         if (FileInjector.IsSupported && FileInjector.PasteFiles(saved.ToArray()))
