@@ -331,6 +331,8 @@ internal sealed class LowLevelMouseGestureSource : IDisposable
     /// </summary>
     private IntPtr OnMiddleDown(int nCode, IntPtr wParam, IntPtr lParam)
     {
+        // 中键按下一律吞掉，统计一次「本程序拦截了多少事件」（诊断用）
+        Interlocked.Increment(ref _evtSwallowed);
         lock (_stateLock)
         {
             _middleDown = true;

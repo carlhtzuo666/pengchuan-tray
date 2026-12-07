@@ -1,3 +1,25 @@
+## [0.4.2] - 2026-12-07
+
+**删除国内镜像兜底**（用户要求）：模型下载只认自有 CDN。
+
+### 变更
+
+- `ModelStore` 移除 `hf-mirror` 相关全部代码：`MirrorModelUrl` / `MirrorTokensUrl` /
+  `MirrorVadUrl`、`ModelSource` 多源抽象、`BuildSources()`、`TryDownloadFromAsync()` 的镜像分支。
+  下载流程简化为「自有 CDN 整包 → 解压 → 校验 → 补 VAD」。
+- 下载失败不再静默回落到低质量模型，而是**明确失败 + 给出指引**
+  （检查 CDN 是否已上传，或改用本地导入）。
+- 顺手修掉 `LowLevelMouseGestureSource._evtSwallowed` 死字段告警（CS0649）：
+  中键按下拦截时真实累加，诊断里的「拦截数」现在有值。
+
+### 为什么删
+
+1. **质量差**：镜像只有 2025-09-09「粤语增强」版，中英混说明显劣于官方 2024-07-17。
+   实测同一句中文：官方 `function / async / unit` 全对，镜像识别成
+   `方UCTION / ASYNK / UNIQUE`。这是「中英混说」核心场景的致命退化。
+2. **速度也不占优**：镜像单流约 0.5 MB/s，不比自有 CDN 并行下载快。
+
+宁可明确失败，也不给用户一个更差的模型（静默降级 = 静默失效）。
 # 变更日志
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。版本号以 `PengchuanTray.csproj` 的 `<Version>` 为唯一事实源。

@@ -8,37 +8,28 @@ namespace PengchuanTray.VoiceInput.Infrastructure;
 /// <summary>
 /// 模型仓库：解析目录、校验文件、按需下载解压、本地导入。
 ///
-/// ## 为什么有多个下载源（2026-12-07 用户要求）
-/// GitHub 在国内基本不可达，绝不能作为默认源。因此按顺序尝试：
-///   1. **自有 CDN**`（默认 https://share.ailinkfree.com/t/models/）`：
-///      托管 `sensevoice.tar.bz2` + `silero_vad.onnx`，一次到位、最省流量。
-///      未上传前会 404，自动跳到下一源。
-///   2. **国内镜像 hf-mirror**：直接取 `model.int8.onnx` 与 `tokens.txt`（无需解压）。
-///      注意它对应的是 2025-09-09（粤语增强）版本，与 2024-07-17 架构兼容。
+/// ## 只有一个下载源：自有 CDN（2026-12-07 用户决定）
+/// 曾经同时支持「国内镜像 hf-mirror」兜底，已按要求删除：
+/// 镜像上只有 2025-09-09「粤语增强」版，中英混说准确率明显劣于官方 2024-07-17
+/// （实测：`function / async / unit` 被识别成「方UCTION / ASYNK / UNIQUE」），
+/// 而且单流速度也不理想 —— 与其让用户拿到一个更差的模型，不如明确失败并给出指引。
 ///
-/// 下载一律**并行分段**：实测单连接被限速到 0.02~0.5 MB/s，8 段并行可到 1.4~3 MB/s。
+/// 现在：只从 `voiceModelBaseUrl`（默认 `https://share.ailinkfree.com/t/models/`）
+/// 下载整包 `sensevoice.tar.bz2` 与 `silero_vad.onnx`。
+/// 下载失败时的正确做法是：检查 CDN 上是否已上传、或用「导入本地模型目录」。
 ///
-/// 模型不放安装包：228 MB 权重塞进程序既拖慢启动也没必要，
+/// 下载一律**并行分段**：单连接被限速到 0.02~0.5 MB/s，8 段并行实测可到 1.4~5.5 MB/s。
+///
+/// 模型不放安装包：228 MB 权重放进程序既拖慢分发也没必要，
 /// 默认落在 D 盘（全局 §17），不可写时回落到应用数据目录。
 /// </summary>
 internal sealed class ModelStore : IModelStore
 {
-    /// <summary>自有 CDN 上的整包文件名（tar.bz2，含 model.int8.onnx + tokens.txt + 示例音频）。</summary>
+    /// <summary>CDN 上的整包文件名（tar.bz2，含 model.int8.onnx + tokens.txt）。</summary>
     private const string BundleFileName = "sensevoice.tar.bz2";
 
-    /// <summary>自有 CDN 上的 Silero VAD 文件名。</summary>
+    /// <summary>CDN 上的 Silero VAD 文件名。</summary>
     private const string VadFileName = "silero_vad.onnx";
-
-    /// <summary>国内镜像：直接给两个文件，省掉解压。</summary>
-    private const string MirrorModelUrl =
-        "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/resolve/main/model.int8.onnx";
-
-    private const string MirrorTokensUrl =
-        "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09/resolve/main/tokens.txt";
-
-    /// <summary>国内镜像上的 Silero VAD（自有 CDN 未上传时兜底）。</summary>
-    private const string MirrorVadUrl =
-        "https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_vad.onnx";
 
     /// <summary>识别必需的模型文件（相对模型目录）。</summary>
     private static readonly string[] RequiredFiles = { "model.int8.onnx", "tokens.txt" };
@@ -54,7 +45,7 @@ internal sealed class ModelStore : IModelStore
     }
 
     /// <param name="root">模型根目录（其下建 sensevoice-small\ 与 silero_vad.onnx）。</param>
-    /// <param name="baseUrl">自有 CDN 前缀（以 / 结尾）；空则只用国内镜像。</param>
+    /// <param name="baseUrl">自有 CDN 前缀（以 / 结尾）；空则无法下载，只能本地导入。</param>
     public ModelStore(string root, string? baseUrl, Action<string> log)
     {
         _root = root;
@@ -102,71 +93,24 @@ internal sealed class ModelStore : IModelStore
             return true;
         }
 
+        if (_baseUrl.Length == 0)
+        {
+            _log("未配置语音模型下载源（voiceModelBaseUrl 为空）：请填写自有 CDN 地址，"
+                + "或手动把 model.int8.onnx 与 tokens.txt 放进模型目录");
+            return false;
+        }
+
         Directory.CreateDirectory(_root);
         Directory.CreateDirectory(_modelDirectory);
 
-        foreach (var source in BuildSources())
+        try
         {
-            try
-            {
-                _log($"语音模型下载源：{source.Name}");
-                var ok = await TryDownloadFromAsync(source, progress, ct).ConfigureAwait(false);
-                if (!ok)
-                {
-                    continue;
-                }
-                // 主模型到位后再补 VAD（失败不阻断）
-                await EnsureVadAsync(progress is null ? null : Sub(progress, 0.95, 0.05), ct).ConfigureAwait(false);
-                if (IsReady)
-                {
-                    progress?.Report(1);
-                    _log($"语音模型就绪：{_modelDirectory}（来源 {source.Name}）");
-                    return true;
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                _log($"下载源 {source.Name} 失败：{ex.GetType().Name}: {ex.Message}");
-            }
-        }
+            _log($"语音模型下载源：{_baseUrl}");
 
-        _log("所有下载源均失败，请改用「导入本地模型目录」或检查网络");
-        return false;
-    }
-
-    /// <summary>
-    /// 下载源列表（顺序即优先级）。自有 CDN 优先；未上传时自动落到国内镜像。
-    /// </summary>
-    private IReadOnlyList<ModelSource> BuildSources()
-    {
-        var list = new List<ModelSource>();
-        if (_baseUrl.Length > 0)
-        {
-            list.Add(new ModelSource("自有 CDN", _baseUrl + BundleFileName, Bundle: true));
-        }
-        // 国内镜像：直接给成品文件，不用解压。
-        // ⚠ 质量提示（2026-12-07 实测）：镜像上只有 2025-09-09「粤语增强」版，
-        // 中英混说明显劣于官方 2024-07-17（同一句英文术语 function/async/unit
-        // 被识别成「方UCTION/ASYNK/UNIQUE」）。因此它只作「跑得起来」的兜底，
-        // 主源必须是自有 CDN。
-        list.Add(new ModelSource("国内镜像 hf-mirror（粤语增强版，中文准确率略低）", MirrorModelUrl, Bundle: false));
-        return list;
-    }
-
-    /// <summary>从某个源把主模型文件取到模型目录。</summary>
-    private async Task<bool> TryDownloadFromAsync(ModelSource source, IProgress<double>? progress, CancellationToken ct)
-    {
-        var downloadProgress = progress is null ? null : Sub(progress, 0, 0.9);
-
-        if (source.Bundle)
-        {
             var bundle = Path.Combine(_root, "_dl", BundleFileName);
             Directory.CreateDirectory(Path.GetDirectoryName(bundle)!);
-            await DownloadAsync(source.Url, bundle, downloadProgress, ct).ConfigureAwait(false);
+            await DownloadAsync(_baseUrl + BundleFileName, bundle,
+                progress is null ? null : Sub(progress, 0, 0.9), ct).ConfigureAwait(false);
 
             var extractDir = Path.Combine(_root, "_dl", "extract");
             if (Directory.Exists(extractDir))
@@ -177,30 +121,45 @@ internal sealed class ModelStore : IModelStore
 
             if (!RunTar(bundle, extractDir))
             {
-                _log("模型解压失败：本机缺少可用的 tar.exe，请手动解压后导入模型目录");
+                _log("模型解压失败：本机缺少可用的 tar.exe，请手动解压后把 "
+                    + "model.int8.onnx 与 tokens.txt 放进模型目录");
                 return false;
             }
 
             foreach (var name in RequiredFiles)
             {
-                var found = Directory.EnumerateFiles(extractDir, name, SearchOption.AllDirectories).FirstOrDefault();
+                var found = Directory.EnumerateFiles(extractDir, name, SearchOption.AllDirectories)
+                    .FirstOrDefault();
                 if (found is null)
                 {
-                    _log($"模型包内未找到 {name}");
+                    _log($"模型包内未找到 {name}，请检查 CDN 上的 {BundleFileName} 是否完整");
                     return false;
                 }
                 File.Copy(found, Path.Combine(_modelDirectory, name), true);
             }
             try { Directory.Delete(extractDir, true); } catch { /* 清理失败不影响使用 */ }
-            return IsReady;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _log($"语音模型下载失败：{ex.GetType().Name}: {ex.Message}"
+                + "（请检查 CDN 上是否已上传模型，或改用本地导入）");
+            return false;
         }
 
-        // 镜像模式：两个文件分别下（tokens.txt 很小，用单流即可）
-        await DownloadAsync(source.Url, Path.Combine(_modelDirectory, "model.int8.onnx"),
-            downloadProgress, ct).ConfigureAwait(false);
-        await DownloadAsync(MirrorTokensUrl, Path.Combine(_modelDirectory, "tokens.txt"),
-            null, ct).ConfigureAwait(false);
-        return IsReady;
+        if (!IsReady)
+        {
+            _log($"模型文件仍不完整：{string.Join('、', MissingFiles)}");
+            return false;
+        }
+
+        await EnsureVadAsync(progress is null ? null : Sub(progress, 0.95, 0.05), ct).ConfigureAwait(false);
+        progress?.Report(1);
+        _log($"语音模型就绪：{_modelDirectory}");
+        return true;
     }
 
     /// <summary>下载 Silero VAD（失败只记日志，不阻断主流程）。</summary>
@@ -211,34 +170,25 @@ internal sealed class ModelStore : IModelStore
             progress?.Report(1);
             return;
         }
-        // 先自有 CDN，再国内镜像；都失败就跳过（VAD 只是优化，识别仍可用）
-        var candidates = new List<string>();
-        if (_baseUrl.Length > 0)
+        if (_baseUrl.Length == 0)
         {
-            candidates.Add(_baseUrl + VadFileName);
+            progress?.Report(1);
+            return;
         }
-        candidates.Add(MirrorVadUrl);
-
-        Exception? last = null;
-        foreach (var url in candidates)
+        try
         {
-            try
-            {
-                await DownloadAsync(url, VadModelPath, progress, ct).ConfigureAwait(false);
-                _log($"Silero VAD 就绪：{VadModelPath}");
-                return;
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                last = ex;
-                _log($"Silero VAD 源不可用（{new Uri(url).Host}）：{ex.Message}");
-            }
+            await DownloadAsync(_baseUrl + VadFileName, VadModelPath, progress, ct).ConfigureAwait(false);
+            _log($"Silero VAD 就绪：{VadModelPath}");
         }
-        _log($"Silero VAD 全部源失败（将跳过静音裁剪）：{last?.Message}");
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // VAD 只是优化：缺失时识别仍可用，只是不做静音裁剪
+            _log($"Silero VAD 下载失败（将跳过静音裁剪）：{ex.GetType().Name}: {ex.Message}");
+        }
         progress?.Report(1);
     }
 
@@ -249,8 +199,8 @@ internal sealed class ModelStore : IModelStore
     /// <summary>
     /// 并行分段下载（2026-12-07 重写）。
     ///
-    /// 为什么必须并行：单连接被 CDN/GitHub 限速到 0.02~0.5 MB/s，228 MB 要几十分钟；
-    /// 8 段并行实测聚合 1.4~3 MB/s。
+    /// 为什么必须并行：单连接被 CDN 限速到 0.02~0.5 MB/s，228 MB 要几十分钟；
+    /// 8 段并行实测聚合 1.4~5.5 MB/s。
     ///
     /// 断点续传粒度是**分片**：每个分片单独落盘为 &lt;目标&gt;.parts\NNN.part，
     /// 已完整的分片下次直接跳过；全部分片到齐后顺序合并。
@@ -260,7 +210,7 @@ internal sealed class ModelStore : IModelStore
         IProgress<double>? progress, CancellationToken ct)
     {
         using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("PengchuanTray/0.4.0");
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("PengchuanTray/0.4.2");
 
         // 1) 探测总大小与是否支持分段
         long total;
@@ -495,7 +445,4 @@ internal sealed class ModelStore : IModelStore
             return false;
         }
     }
-
-    /// <summary>一个下载源。</summary>
-    private sealed record ModelSource(string Name, string Url, bool Bundle);
 }
