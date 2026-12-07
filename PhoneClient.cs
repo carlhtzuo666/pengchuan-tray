@@ -14,10 +14,12 @@ public sealed record RemoteFile(string Name, string Url, long Size = 0, long Mti
 
 /// <summary>
 /// 手机端发来的一条文字（手机端 <c>/api/clip/latest</c> 返回）。
-/// Id 单调递增，电脑端按 Id 去重，避免同一条反复写入剪贴板。
+/// Id 单调递增（毫秒时间戳为基准），电脑端按 Id 去重，避免同一条反复写入剪贴板。
 /// Enter=true 表示手机端点了「发送」，电脑端送达文字后还要按一次回车。
+/// Ts 是手机端创建该帧的毫秒时间戳（Date.now()），用于「过时投递丢弃」判定；
+/// 老版本手机不下发该字段时为 0，调用方按 Id 兜底（Id 本身就是毫秒时间戳）。
 /// </summary>
-public sealed record RemoteClip(long Id, string Text, bool Enter, string Mode, bool FileDeliver, string[] FileNames, bool Realtime, string[] FileIds);
+public sealed record RemoteClip(long Id, string Text, bool Enter, string Mode, bool FileDeliver, string[] FileNames, bool Realtime, string[] FileIds, long Ts = 0);
 
 /// <summary>
 /// 手机触控板下发的一次鼠标指令（手机端 <c>/api/mouse/latest</c> 返回）。
@@ -182,7 +184,9 @@ public sealed class PhoneClient : IDisposable
                     }
                 }
             }
-            result.Add(new RemoteClip(id, text, enter, string.Empty, true, names.ToArray(), false, ReadFileIds(one)));
+            // 手机端创建该帧的毫秒时间戳：过时投递丢弃的时间基准（缺失时为 0）
+            var ts = one.TryGetProperty("ts", out var tsEl) && tsEl.TryGetInt64(out var tsValue) ? tsValue : 0;
+            result.Add(new RemoteClip(id, text, enter, string.Empty, true, names.ToArray(), false, ReadFileIds(one), ts));
         }
         return result;
     }
@@ -256,7 +260,9 @@ public sealed class PhoneClient : IDisposable
         var realtime = root.TryGetProperty("realtime", out var rt) && rt.ValueKind == JsonValueKind.True;
         // 云端文件 id（2026-12-05 跨网根治）：跨网时电脑用 id 换直链下载，不依赖手机局域网
         var fileIds = ReadFileIds(root);
-        return new RemoteClip(id, text, enter, mode, fileDeliver, names.ToArray(), realtime, fileIds);
+        // 手机端创建该帧的毫秒时间戳：过时投递丢弃的时间基准（缺失时为 0，按 Id 兜底）
+        var ts = root.TryGetProperty("ts", out var tsEl) && tsEl.TryGetInt64(out var tsValue) ? tsValue : 0;
+        return new RemoteClip(id, text, enter, mode, fileDeliver, names.ToArray(), realtime, fileIds, ts);
     }
 
     /// <summary>

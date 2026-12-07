@@ -133,6 +133,12 @@ internal static class TextInjector
     internal static bool IsSupported => OperatingSystem.IsWindows();
 
     /// <summary>
+    /// 当前前台窗口句柄。语音输入的「双击左键发送」用它做武装窗口校验：
+    /// 只有前台窗口仍是文字注入时的那个，双击才被当作发送，否则一个左键都不拦。
+    /// </summary>
+    internal static nint ForegroundWindow() => GetForegroundWindow();
+
+    /// <summary>
     /// 当前前台窗口的「类名 | 标题」，仅用于排障日志。
     /// 注入打偏时靠它判断焦点当时到底在哪个窗口（不记录输入内容，无隐私风险）。
     /// </summary>
@@ -194,6 +200,19 @@ internal static class TextInjector
         return Send(
             KeyboardKey(VK_RETURN, SCAN_RETURN, false),
             KeyboardKey(VK_RETURN, SCAN_RETURN, true));
+    }
+
+    /// <summary>
+    /// 发送一次 Ctrl+Enter：部分聊天工具（企业微信、Teams 等）把 Ctrl+Enter 当「发送」，
+    /// 而普通 Enter 是换行。语音输入的「双击左键发送」允许用户选这一档。
+    /// </summary>
+    internal static bool PressCtrlEnter()
+    {
+        return Send(
+            KeyboardKey(VK_LCONTROL, SCAN_LCONTROL, false),
+            KeyboardKey(VK_RETURN, SCAN_RETURN, false),
+            KeyboardKey(VK_RETURN, SCAN_RETURN, true),
+            KeyboardKey(VK_LCONTROL, SCAN_LCONTROL, true));
     }
 
     /// <summary>

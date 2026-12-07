@@ -3,23 +3,30 @@
   <assemblyIdentity version="1.0.0.0" name="PengchuanTray.app" />
 
   <!--
-    requestedExecutionLevel 说明（2026-11-16 修订）：
+    requestedExecutionLevel 说明（2026-12-06 二次修订，重要）：
 
-    托盘要往「当前前台窗口」注入键鼠输入，而 Windows 的 UIPI 规则是
-    「低完整性进程不能把输入注入到高完整性窗口」。当用户以管理员身份使用电脑
-    （前台窗口属高完整性进程）时，asInvoker 的托盘注入会被系统静默丢弃：
-    SetCursorPos 返回 false、SendInput 返回成功但光标/按键全部无效（err=0，
-    极难排查）。真机实测：同一坐标下管理员进程 SetCursorPos=True 生效，
-    asInvoker 托盘则 False 无效。
+    ⚠️ 已从 requireAdministrator 改回 asInvoker。
 
-    因此选择 requireAdministrator：托盘只在用户显式双击/登录自启时启动一次，
-    提权是「安装型工具」的常规形态；换来的是无论前台是什么权限的窗口都能正常注入。
-    uiAccess 保持 false（真正的 UIAccess 需要受信任目录+签名，本机不满足）。
+    原因（实测）：MSIX 打包应用**一旦提权就丢失基于包标识的能力授权**。
+    现象与证据：
+      · 提权运行时，WASAPI 采集返回 Core Audio error 0x80070005(E_ACCESSDENIED)，
+        即便清单已声明 <DeviceCapability Name="microphone" /> 且系统隐私设置允许；
+      · 同一台机器、同一份代码，非提权运行（普通 exe）录音完全正常
+        （4 秒、峰值 -40 dBFS，已实测）；
+      · 提权运行时全局低级钩子（WH_MOUSE_LL / WH_KEYBOARD_LL）回调被静默丢弃，
+        RegisterHotKey 则正常 —— 典型的「提权 + 包标识」能力失效特征。
+
+    语音输入是本次新增的核心功能，麦克风与全局钩子都依赖「非提权 + 包标识正常」，
+    因此标准用户权限优先。
+
+    代价：无法把键鼠输入注入到**以管理员身份运行**的窗口（UIPI 限制）。
+    日常办公（浏览器 / 聊天工具 / 编辑器 / Office）都不是提权进程，不受影响。
+    确实需要往提权窗口输入时，用免安装版并以管理员身份手动启动一次即可。
   -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
       </requestedPrivileges>
     </security>
   </trustInfo>

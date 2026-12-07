@@ -76,6 +76,26 @@ public sealed class AppSettings
     public bool IsClipInjectMode => ClipDeliveryMode != ClipModeClipboard;
 
     /// <summary>
+    /// 过时投递闸门总开关（默认开启，2026-12-06 用户要求）。
+    ///
+    /// 开启后：手机端创建的投递帧（文字 / 文件）超过
+    /// <see cref="StaleDeliveryWindowSeconds"/> 仍未送达，就只 ack 作废，
+    /// 不再补投、不再重新下载 —— 用户当时没传成功的内容，晚到只会是垃圾信息。
+    /// 关闭后完全恢复旧的「无限期补投」行为（排障 / 回滚用）。
+    /// </summary>
+    public bool DropStaleDeliveries { get; set; } = true;
+
+    /// <summary>
+    /// 过时窗口（秒）：从手机端创建帧的时刻算起，超过该时长仍未送达即作废。
+    /// 默认 30 秒（用户明确要求）。设 0 等价于关闭闸门。
+    ///
+    /// 注意：本窗口只约束「帧的年龄」，**不约束单次下载耗时** ——
+    /// 几 MB 文件经热点上传需要 20~60 秒，那个等待上限是
+    /// TrayContext.CloudPendingWaitMs（45 秒），两者互不影响（见 HANDOFF 1.4）。
+    /// </summary>
+    public int StaleDeliveryWindowSeconds { get; set; } = 30;
+
+    /// <summary>
     /// 实时同步输入（边打边传）：手机端打字停顿约 300ms 就推送，电脑端做差分注入，
     /// 包括按退格镜像删除。默认关闭——这会把输入中的草稿也实时送到电脑，
     /// 属于需要用户主动选择的高打扰模式。老配置无此键时保留默认 false。
@@ -278,6 +298,111 @@ public sealed class AppSettings
             Microsoft.Win32.RegistryView.Registry64);
         using var sub = key.OpenSubKey(@"SOFTWARE\Microsoft\Cryptography");
         return sub?.GetValue("MachineGuid") as string ?? string.Empty;
+    }
+
+    // ===== 语音输入（中键长按说话）=====
+
+    /// <summary>发送键：普通回车（默认）。聊天工具里 Enter 即发送。</summary>
+    public const string VoiceSendKeyEnter = "Enter";
+
+    /// <summary>发送键：Ctrl+Enter（企业微信 / Teams 等以 Ctrl+Enter 发送的工具）</summary>
+    public const string VoiceSendKeyCtrlEnter = "CtrlEnter";
+
+    /// <summary>发送键：Shift+Enter（换行不发送）</summary>
+    public const string VoiceSendKeyShiftEnter = "ShiftEnter";
+
+    /// <summary>触发模式：按住说话，松开出字</summary>
+    public const string VoiceModeHold = "Hold";
+
+    /// <summary>触发模式：按一下开始、再按一下结束（中途可以松手）</summary>
+    public const string VoiceModeToggle = "Toggle";
+
+    /// <summary>语音输入总开关（默认关闭，需用户主动打开；打开时才会装全局鼠标钩子）。</summary>
+    public bool VoiceInputEnabled { get; set; }
+
+    /// <summary>触发模式：<see cref="VoiceModeHold"/>（默认）或 <see cref="VoiceModeToggle"/>。</summary>
+    public string VoiceTriggerMode { get; set; } = VoiceModeHold;
+
+    /// <summary>中键长按阈值（毫秒）：低于它的按下按普通中键点击处理，原样放行。</summary>
+    public int VoiceHoldThresholdMs { get; set; } = 300;
+
+    /// <summary>
+    /// 完全接管中键（默认关闭）。关闭时短按中键照旧放行，浏览器自动滚动不受影响；
+    /// 打开后按下/抬起都吞掉，代价是中键在浏览器里的原功能全部失效。
+    /// </summary>
+    public bool VoiceTakeOverMiddleClick { get; set; }
+
+    /// <summary>是否允许「双击左键 = 发送」（默认开启，仅在 4 秒武装窗口内且前台窗口未变时生效）。</summary>
+    public bool VoiceSendOnDoubleClick { get; set; } = true;
+
+    /// <summary>双击左键的武装窗口（毫秒），默认 4000。</summary>
+    public int VoiceSendArmWindowMs { get; set; } = 4000;
+
+    /// <summary>发送键种类，见 VoiceSendKey* 常量。</summary>
+    public string VoiceSendKey { get; set; } = VoiceSendKeyEnter;
+
+    /// <summary>注入后是否补一个空格（连续口述不粘连）。</summary>
+    public bool VoiceAddTrailingSpace { get; set; } = true;
+
+    /// <summary>单次录音上限（秒），防误触长按无限录。</summary>
+    public int VoiceMaxSeconds { get; set; } = 60;
+
+    /// <summary>识别语言：auto / zh / en。短句纯英文时 auto 可能误判，可手动锁定。</summary>
+    public string VoiceLanguage { get; set; } = "auto";
+
+    /// <summary>模型根目录（默认 D 盘，遵循全局 §17；不可写时自动回落到应用数据目录）。</summary>
+    public string VoiceModelDir { get; set; } = @"D:\PengchuanTray\models";
+
+    /// <summary>
+    /// 备用触发键（键盘），默认关闭。
+    ///
+    /// 为什么需要它（2026-12-06 实测）：Scribe 等程序也装 WH_MOUSE_LL 且 suppress=true，
+    /// 会先把中键事件吞掉，导致排在后面的钩子永远收不到——长按中键就毫无反应。
+    /// 低级钩子之间**无法抢占优先级**，所以给自己留一条不受鼠标争抢的备用通道。
+    /// 取值：空 = 关闭；否则为 Keys 名（如 "F8"、"F9"、"ScrollLock"）。
+    /// **默认 F8**：中键被 Scribe 抢占时（2026-12-06 实测），这是唯一还能用的触发方式。
+    /// </summary>
+    public string VoiceFallbackKey { get; set; } = "F8";
+
+    /// <summary>备用键是否已启用（空字符串等价于关闭）。</summary>
+    public bool HasFallbackKey => !string.IsNullOrWhiteSpace(VoiceFallbackKey);
+
+    /// <summary>
+    /// 「发送」热键，默认 F9。空 = 关闭。
+    ///
+    /// 为什么需要它：双击左键发送依赖全局鼠标钩子，而 MSIX 打包版的 AppContainer
+    /// 会静默丢弃钩子回调（2026-12-06 实测），打包版里收不到任何左键事件，
+    /// 双击发送不可能成立。热键在打包版里可靠，因此留一条等效通道。
+    /// </summary>
+    public string VoiceSendHotkey { get; set; } = "F9";
+
+    /// <summary>
+    /// 解析实际可用的模型根目录：优先配置值，建不出目录就回落到
+    /// <see cref="DataDirectory"/> 下的 models（MSIX 只读安装目录也能用）。
+    /// </summary>
+    public string ResolveVoiceModelDir()
+    {
+        var configured = string.IsNullOrWhiteSpace(VoiceModelDir)
+            ? @"D:\PengchuanTray\models"
+            : VoiceModelDir.Trim();
+        try
+        {
+            Directory.CreateDirectory(configured);
+            return configured;
+        }
+        catch
+        {
+            var fallback = Path.Combine(DataDirectory(), "models");
+            try
+            {
+                Directory.CreateDirectory(fallback);
+            }
+            catch
+            {
+                // 连回退目录都建不出：返回路径让上层报「模型未就绪」，不要在这里抛
+            }
+            return fallback;
+        }
     }
 
     public void Save()

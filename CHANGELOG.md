@@ -4,6 +4,145 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/)。
 
+> 说明：0.2.12–0.2.31 的改动记录散落在 `HANDOFF` 与 git log 中，本文件自 0.2.32 起恢复维护。
+
+## [0.4.0] - 2026-12-07
+
+**单进程单图标定稿** + 语音状态可见化。用户反馈两点：长按中键看不到语音标识、出现两个贴传图标。
+
+### 修复（真 bug）
+
+- **绿色版启动即退出**：`Program.cs` 的「开发实例让步」判据
+  `GetProcessesByName("PengchuanTray").Length > 0` 把**自身**也算进去，
+  非打包实例必然判为「打包版在跑」而退出（日志：`检测到 MSIX 打包版正在运行，让步退出`）。
+  改为排除 `Environment.ProcessId`，并去掉 3 秒等待。
+- **后台通知全部静默丢失**：`UiNotify` 在后台线程取 `SynchronizationContext.Current` 得到
+  `null`，于是所有「后台来的气泡」变成只写日志。改为使用构造时缓存的 `_uiContext`。
+
+### 变更
+
+- **架构回到单进程**：语音重新内嵌进托盘，删除 `voicehelper/` 独立进程工程与
+  `D:\PengchuanTray\PengchuanVoice.exe`；卸载 MSIX 安装版、删除旧计划任务，
+  只保留一个绿色单文件 `D:\PengchuanTray\PengchuanTray.exe` + 启动文件夹快捷方式。
+- **中键改为「先扣住再分流」**：短按补发一次原生点击；长按完全吞掉 →
+  **长按时不再弹浏览器自动滚动图标**，也不会边说话边滚页面。
+- **新增语音状态浮层 `VoiceIndicator.cs`**：录音中「正在听…」、识别中「识别中…」、
+  成功「已输入」、失败显示原因。不抢焦点、不进 Alt+Tab、不占任务栏。
+- 托盘菜单语音项改为：总开关 / 按一下开始结束 / 打开模型目录 / 诊断。
+- 打包（MSIX）形态下点语音会明确提示「安装版拿不到麦克风与钩子，请用绿色版」，
+  不再静默失效。
+
+### 用户操作
+
+托盘右键 →「语音输入（长按中键说话）」勾上 → 长按中键说话（屏幕底部出现「正在听…」）
+→ 松开出字 → 双击左键发送。中键被 Scribe 抢占时用 **F8 / F9**。
+
+## [0.3.6] - 2026-12-06
+
+架构修正：**语音输入改为独立进程**（`PengchuanVoice.exe`），托盘只负责启停。
+
+### 为什么改（实测结论）
+
+首版把语音链路做进托盘，MSIX 打包环境里三项能力实测全部失效：
+
+| 能力 | 非打包进程 | MSIX 打包进程 |
+|---|---|---|
+| WASAPI (CoreAudio) 录音 | ✅ 4s / −40 dBFS | ❌ `E_ACCESSDENIED 0x80070005` |
+| waveIn (WinMM) 录音 | ✅ `rc=0` | ❌ `rc=1` |
+| 全局低级钩子 `WH_*_LL` | ✅ 收到事件 | ❌ 句柄成功但**回调零次** |
+| `RegisterHotKey` | ✅ | ✅ |
+
+这与是否提权无关（非打包 + 提权照样可以）。用户看到的两个现象
+（「识别不出中文」「双击左键不发送」）根因都是它：
+中键事件被 Scribe 先吞掉，托盘一个事件都没收到，等于整条链路没启动。
+
+### 变更
+
+- **新增独立进程 `voicehelper\PengchuanVoice.exe`**（发布到 `D:\PengchuanTray\`）：
+  鼠标钩子 + F8 说话热键 + F9 发送热键 + WASAPI 录音 + Silero VAD + SenseVoice 识别 + 注入。
+  它**链接**托盘的 `VoiceInput\**` 与 `TextInjector.cs`，不复制实现。
+- **托盘移除内嵌语音实现**：`<Compile Remove="VoiceInput\**" />`，
+  同时去掉 `org.k2fsa.sherpa.onnx*`、`NAudio.Wasapi` 依赖 —— **包体 19.4 MB → 10.9 MB**。
+- **托盘菜单改为**：启动 / 编辑 `voice.json` / 打开程序目录 / 诊断。
+  启动状态持久化到 `voiceInputEnabled`，托盘重启后自动拉起语音进程。
+- **诊断菜单**：一次性展示进程、程序路径、配置、模型、Scribe 冲突、最近 5 行日志。
+- **`app.manifest` 改回 `asInvoker`**（原 `requireAdministrator` 会让注入与能力授权都更糟）。
+- 删除诊断用的 `MicProbeCommand.cs`（打包内探针，结论已固定进文档）。
+
+### 用户操作
+
+托盘右键 →「语音输入：启动」→ 长按鼠标中键说话 → 松开出字 → 双击左键发送。
+中键被 Scribe 抢占时改用 **F8 说话 / F9 发送**。
+
+## [0.3.0] - 2026-12-06
+
+新功能：**语音输入（长按鼠标中键说话，本地识别，双击左键发送）**。全离线，无云端、无计量。
+
+### 新增
+
+- **`VoiceInput/` 分层模块**（Domain 端口 + Application 用例 + Infrastructure 适配器）：
+  - `Domain/DictationState.cs`：状态枚举、`CapturedAudio`、`VoiceGesture` 值对象。
+  - `Domain/Ports.cs`：`IAudioSource` / `IVadGate` / `ISpeechRecognizer` / `ITextSink` / `IModelStore` 五个端口。
+  - `Application/DictationController.cs`：状态机编排（手势 → 录音 → 裁静音 → 识别 → 注入 → 武装发送）。
+  - `Infrastructure/WasapiAudioSource.cs`：NAudio 3.1 `WasapiRecorderBuilder`（共享模式 + 事件同步 + MMCSS），
+    任意设备格式归一为 16 kHz 单声道 float，盒式重采样 + 峰值判静音。
+  - `Infrastructure/SileroVadGate.cs`：Silero VAD 裁首尾静音（fail-open，缺模型不影响识别）。
+  - `Infrastructure/SherpaRecognizer.cs`：sherpa-onnx `OfflineRecognizer` + **SenseVoice-Small int8**，
+    `greedy_search`，自带 ITN，剥除 `<|zh|>` 类控制标记。
+  - `Infrastructure/LowLevelMouseGestureSource.cs`：`WH_MOUSE_LL` 全局钩子（中键长短按 + 双击左键 + 注入事件过滤）。
+  - `Infrastructure/ModelStore.cs`：模型校验 / 断点续传下载 / `tar.exe` 解压 / 本地目录导入。
+  - `Infrastructure/TextInjectorSink.cs`：把既有 `TextInjector` 包成端口实现。
+- **`TextInjector.PressCtrlEnter()` / `TextInjector.ForegroundWindow()`**：发送键第三档与武装窗口校验用。
+- **`AppSettings` 语音输入设置**（12 项）：总开关、触发模式、长按阈值、接管中键、双击发送、
+  武装窗口、发送键、补空格、录音上限、识别语言、模型目录。
+- **托盘菜单**：语音输入开关 / 按一下开始结束 / 语音模型检查下载。
+- **MSIX `microphone` 设备能力**（`Package/AppxManifest.xml` 与 `Package/stage/` 各一份）。
+
+### 设计要点
+
+- **中键短按保留原功能**：按下直接放行系统事件（浏览器自动滚动、链接新标签不受影响）；
+  只有「超过阈值的按住」才吞掉抬起。原因见 `LowLevelMouseGestureSource` 类注释——
+  「先拦后重放」会让浏览器在按下瞬间进入又立刻退出自动滚动，等于废掉该功能。
+- **双击左键发送有三重约束**：注入成功后才武装、窗口默认 4 秒、且前台窗口必须仍是注入时的那个。
+  窗口外一个左键事件都不拦，切走窗口立即解除，避免在别的程序里误发。
+- **注入事件过滤**：`LLMHF_INJECTED` 一律放行，保护手机触控板注入的左键与本程序自己的 `LeftClick`，
+  不会自激。
+- **钩子存活探测**：低级钩子被系统静默摘除时自动重装（由既有 ticker 每秒检查，未启用时零开销）。
+- **模型不打包**：234 MB 权重不进安装包，首次使用按需下载到 `D:\PengchuanTray\models`（§17）。
+
+### 已知限制
+
+- 与 Scribe 同时运行时两者都监听中键，可能重复触发；启动时会检测并提示。
+- 中键长按结束后浏览器可能停留在「自动滚动已武装」状态，下一次点击自动解除；
+  如需彻底避免，可打开「完全接管中键」（代价是中键在浏览器里的原功能失效）。
+- 麦克风权限被系统拒绝时只给提示，不崩溃（MSIX 需 `microphone` 能力，已声明）。
+
+## [0.2.32] - 2026-12-06
+
+行为变更：**过时投递不再补传**（用户要求：当时没传成功的文字/文件，30 秒后一律作废）。
+
+### 新增
+
+- **`DeliveryFreshness.cs`**：30 秒新鲜度闸门的唯一权威实现（`AgeMs` / `IsStale` / `StampOf`）。
+  - 时间基准取手机端 `ts`（`Date.now()` 毫秒），缺失时用 `Id` 兜底（手机端 `Id` 即毫秒时间戳）。
+  - 手机时钟超前产生的负年龄夹到 0，避免把刚发的内容误判成垃圾。
+  - `windowMs<=0` 表示关闭闸门，用于回滚。
+- **`AppSettings.DropStaleDeliveries` / `StaleDeliveryWindowSeconds`**：总开关（默认开）与窗口秒数（默认 30）。
+
+### 变更
+
+- **四个投递入口全部加闸门**：`PollClipAsync`（文字/实时帧）、`ReplayCoreAsync`（补偿重放的文件帧）、
+  `ApplyRelayClip`（中继推送帧）、`DeliverRelayFilesAsync`（中继文件下载前二次判龄）。
+  过时帧只 ack 作废，不注入、不写剪贴板、不下载。
+- **`PhoneClient.RemoteClip`** 新增末位可选字段 `Ts`（默认 0，老版本手机缺失时按 `Id` 兜底，协议无需改动）。
+- 丢弃时记 `[过时丢弃] id=… age=…s kind=…` 日志，并给一次 60 秒节流的托盘气泡汇总条数。
+
+### 保持不变（重要边界）
+
+- `CloudPendingWaitMs`（45 秒）**不动**：它是单次投递内等待手机上传就绪的上限，不是帧年龄；
+  改小会复发「大文件全部投递失败」。
+- `PollOutboxAsync`（发件箱自动下载）不纳入 30 秒规则（用户显式发送的文件，语义不同）。
+
 ## [0.2.11] - 2026-11-18
 
 硬化：**死常量清理 + 跨端共享配置源**（硬编码审核 P0→P2 全量落地；手机端同批改动见

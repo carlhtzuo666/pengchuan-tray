@@ -91,19 +91,20 @@ internal static class Program
                 return SendCommand.RunAsync(args).GetAwaiter().GetResult();
             }
 
-            // 双实例保护（2026-11-30 事故）：
-            // MSIX 打包实例（PengchuanTray.exe）与开发实例（dotnet PengchuanTray.dll）
-            // 各自有独立的单实例互斥体（AppContainer 的命名对象命名空间是隔离的），
-            // 所以两份能同时跑。它们会连同一中继房间 role=pc → 互相顶替（日志里
-            // 8~13 分钟一次的「中继断开/已连接」就是互踢），而且两边 settings.json
-            // 是两份不同的（打包版 realtimeSync=false、开发版 true）→ 表现成
-            // 「文字边打边传时好时坏」。这里让开发实例在打包版存在时主动让步。
+            // 重复实例让位（2026-12-07 修）：
+            // 这段原本用来让「开发实例」给「MSIX 打包实例」让路，判据是
+            // GetProcessesByName("PengchuanTray").Length > 0 —— **它把自己也算进去了**，
+            // 于是任何非打包（绿色/开发）实例启动 3 秒后必然判定「打包版在跑」并退出。
+            // 现在已改为只发绿色单版本（不再有 MSIX），这段让步逻辑既无必要也有害，
+            // 改为「排除自身」的正确判据：真有另一个同名进程时才退出。
             if (!IsPackaged() && !args.Any(a => a.Equals("--allow-dev", StringComparison.OrdinalIgnoreCase)))
             {
-                Thread.Sleep(3000); // 给打包版留启动时间（登录时两者几乎同时起来）
-                if (Process.GetProcessesByName("PengchuanTray").Length > 0)
+                var self = Environment.ProcessId;
+                var others = Process.GetProcessesByName("PengchuanTray")
+                    .Count(p => p.Id != self);
+                if (others > 0)
                 {
-                    Log("检测到 MSIX 打包版正在运行，开发实例主动让步退出（调试需要并行时加 --allow-dev）");
+                    Log($"已有一个托盘实例在运行（另有 {others} 个），本次启动退出");
                     return 0;
                 }
             }

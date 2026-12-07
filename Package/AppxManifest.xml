@@ -123,6 +123,12 @@
     <Capability Name="internetClient" />
     <!-- 访问局域网内的手机临时服务 -->
     <Capability Name="privateNetworkClientServer" />
+    <!--
+      语音输入（2026-12-06）：长按鼠标中键说话，本地 SenseVoice 识别。
+      桌面打包应用访问麦克风需要显式声明 device capability，
+      否则 WASAPI 采集会被系统以「无权限」拒绝。Store 提交时需说明用途。
+    -->
+    <DeviceCapability Name="microphone" />
   </Capabilities>
 
   <!--

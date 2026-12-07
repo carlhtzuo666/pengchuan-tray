@@ -239,6 +239,14 @@ public sealed class TrayContext : ApplicationContext
     private DateTime _lastCloudOpenUtc = DateTime.MinValue;
     private const int AppliedClipCapacity = 500;
 
+    /// <summary>
+    /// 过时丢弃累计条数（气泡节流用）：60 秒内最多提示一次，避免重连瞬间刷屏。
+    /// 判定逻辑见 <see cref="DeliveryFreshness"/>。
+    /// </summary>
+    private int _staleDroppedCount;
+    /// <summary>上次「已丢弃过时消息」气泡的时间（UTC），用于 60 秒节流</summary>
+    private DateTime _staleNoticeAtUtc = DateTime.MinValue;
+
     /**
      * 上次轮询所用手机的令牌。
      * 手机端应用重启会换新令牌并重置文字 id 序列，此时必须把 _lastClipId 归零，
@@ -262,6 +270,32 @@ public sealed class TrayContext : ApplicationContext
     private readonly ToolStripMenuItem _realtimeItem;
     /// <summary>「云端文件到达时自动打开取件页」开关项（2026-12-01，默认开）</summary>
     private readonly ToolStripMenuItem _autoOpenCloudItem;
+
+    // ===== 语音输入（2026-12-07 单进程内嵌）=====
+    /// <summary>UI（托盘）线程的同步上下文：后台线程回 UI 必须用它</summary>
+    private readonly SynchronizationContext? _uiContext;
+
+    /// <summary>语音输入总开关菜单项</summary>
+    private readonly ToolStripMenuItem _voiceItem;
+    /// <summary>语音输入触发模式菜单项（按住 / 按一下）</summary>
+    private readonly ToolStripMenuItem _voiceModeItem;
+    /// <summary>语音输入模型目录菜单项</summary>
+    private readonly ToolStripMenuItem _voiceModelItem;
+    /// <summary>语音输入诊断菜单项（钩子是否收到事件、模型是否就绪）</summary>
+    private readonly ToolStripMenuItem _voiceDiagItem;
+
+    /// <summary>语音用例编排器；未开启时为 null</summary>
+    private VoiceInput.Application.DictationController? _dictation;
+    /// <summary>全局鼠标钩子（中键长按 + 双击发送）</summary>
+    private VoiceInput.Infrastructure.LowLevelMouseGestureSource? _gesture;
+    /// <summary>说话热键（中键被抢占时的兜底）</summary>
+    private VoiceInput.Infrastructure.HotkeyTrigger? _talkHotkey;
+    /// <summary>发送热键（等效双击左键，打包/注入受限时更可靠）</summary>
+    private VoiceInput.Infrastructure.HotkeyTrigger? _sendHotkey;
+    /// <summary>模型仓库：解析目录 / 校验</summary>
+    private VoiceInput.Infrastructure.ModelStore? _modelStore;
+    /// <summary>「正在听 / 识别中 / 已输入」浮动指示器</summary>
+    private VoiceInput.Infrastructure.VoiceIndicator? _indicator;
     /** 状态外化：只读状态行（手机/中继/健康度），不可点击 */
     private readonly ToolStripMenuItem _healthItem;
     /** 「复制诊断信息」：把通道读数放进剪贴板便于反馈（绝不包含正文） */
@@ -274,6 +308,11 @@ public sealed class TrayContext : ApplicationContext
 
     public TrayContext()
     {
+        // 捕获创建托盘（UI）线程的同步上下文。后台线程里 SynchronizationContext.Current
+        // 是 null，凡是「从后台线程回到 UI 线程」的动作都必须用这份缓存，否则会被静默丢弃
+        //（2026-12-07 实测：语音浮层与后台气泡都因此完全不显示）。
+        _uiContext = SynchronizationContext.Current;
+
         // 云函数基址从设置注入（字段初始化器不能引用 _settings，只能在构造体内装配）
         _qrClient = new QrOfferClient(_settings.ApiBaseUrl);
         _cloudPickup = new CloudPickupClient(_settings.ApiBaseUrl);
@@ -323,6 +362,12 @@ public sealed class TrayContext : ApplicationContext
         _healthItem = new ToolStripMenuItem("状态：初始化…") { Enabled = false };
         _diagCopyItem = new ToolStripMenuItem("复制诊断信息（反馈用）", null, (_, _) => CopyDiagnostics());
 
+        // 语音输入（2026-12-06 定稿）：实现在独立进程，托盘只负责启停与诊断
+        _voiceItem = new ToolStripMenuItem("语音输入（长按中键说话）", null, (_, _) => ToggleVoiceInput());
+        _voiceModeItem = new ToolStripMenuItem("语音输入：按一下开始/结束", null, (_, _) => ToggleVoiceMode());
+        _voiceModelItem = new ToolStripMenuItem("语音输入：打开模型目录", null, (_, _) => OpenVoiceFolder());
+        _voiceDiagItem = new ToolStripMenuItem("语音输入：诊断", null, (_, _) => ShowVoiceDiagnostics());
+
         var menu = new ContextMenuStrip();
         menu.Items.Add(_statusItem);
         menu.Items.Add(_healthItem);
@@ -352,6 +397,15 @@ public sealed class TrayContext : ApplicationContext
         menu.Items.Add(_autoOpenCloudItem);
         menu.Items.Add(_startupItem);
         menu.Items.Add(_shellItem);
+        menu.Items.Add(new ToolStripSeparator());
+        // 语音输入放前面：这是高频操作，不该埋在最底下
+        menu.Items.Add(_voiceItem);
+        menu.Items.Add(_voiceModeItem);
+        menu.Items.Add(_voiceModelItem);
+        menu.Items.Add(_voiceDiagItem);
+        // 打开菜单时刷新勾选状态（进程可能被外部关掉）
+        menu.Opening += (_, _) => RefreshVoiceMenuState();
+        menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripMenuItem("打开下载文件夹", null, (_, _) => OpenFolder(_settings.ResolvedDownloadFolder)));
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripMenuItem("退出", null, (_, _) => ExitApp()));
@@ -456,6 +510,11 @@ public sealed class TrayContext : ApplicationContext
         _ticker.Interval = _settings.RealtimeSync ? RealtimePollMs : NormalPollMs;
         _ticker.Start();
         RefreshStatus();
+        // 恢复上次的语音开关：开过就在启动时把语音链路装回来（单进程内）。
+        if (_settings.VoiceInputEnabled)
+        {
+            _voiceItem.Checked = StartVoiceInput();
+        }
     }
 
     /// <summary>
@@ -927,6 +986,17 @@ public sealed class TrayContext : ApplicationContext
             }
             // 仍记录最新处理过的 id（日志/排查用），但不再用它做过滤
             _lastClipId = clip.Id;
+            // 过时闸门（2026-12-06 用户要求）：帧从手机端创建时刻算起超过窗口仍未送达，
+            // 说明当时就没传成功；此刻再注入只会把旧文字塞进用户当前输入框。
+            // 只 ack 作废：手机端 ack 只标记 delivered，不影响「回看 / 重发」。
+            if (DropIfStale(DeliveryFreshness.StampOf(clip), "text", clip.Id,
+                    $"realtime={clip.Realtime} fileDeliver={clip.FileDeliver} len={clip.Text.Length}"))
+            {
+                // 登记已处理：中继推送 / 下一轮轮询再遇到同一帧时不再重复判定
+                MarkClipApplied(clip.Id);
+                await _phone.AckClipAsync(phone, clip.Id);
+                return;
+            }
             // 中继推送路径可能已经把这一帧注入过了（推送比轮询快）：
             // 此时只需补一个 ack 把手机端队列清干净，绝不能再注入一遍，
             // 否则同一段文字会重复堆叠（2026-11-28 方案 A 去重）。
@@ -1234,6 +1304,18 @@ public sealed class TrayContext : ApplicationContext
                     await _phone.AckClipAsync(phone, clip.Id);
                     continue;
                 }
+                // 过时闸门（2026-12-06 用户要求）：掉线 / 手机冻结期间堆积的投递帧，
+                // 超过窗口就只 ack 作废，不再下载重投 —— 用户当时没传成功的文件，
+                // 晚几分钟再突然粘进输入框只会是垃圾。
+                if (DropIfStale(DeliveryFreshness.StampOf(clip), "file", clip.Id,
+                        $"names={clip.FileNames.Length}"))
+                {
+                    // 登记已投递 + 推进游标，避免同一帧被反复取出、反复判定
+                    _deliveredClipIds.Add(clip.Id);
+                    _lastClipId = Math.Max(_lastClipId, clip.Id);
+                    await _phone.AckClipAsync(phone, clip.Id);
+                    continue;
+                }
                 // 复用正常投递路径：只投这一次下发的文件名，不做「最近文件」兜底，
                 // 因为补偿重放必须精确，否则会把无关的历史文件粘进输入框。
                 await DeliverFilesAsync(phone, clip.FileNames);
@@ -1287,6 +1369,16 @@ public sealed class TrayContext : ApplicationContext
         if (IsClipApplied(c.Id))
         {
             return; // 已处理过（轮询先到），直接忽略
+        }
+        // 过时闸门（2026-12-06 用户要求）：中继推送在极端情况下也可能延迟很久
+        //（手机长时间冻结后一次性补发），过时帧一律不注入。
+        // 中继路径没有 phone 句柄、无法直接 ack，因此只做本地登记；
+        // 手机端那条记录仍是未送达，后续 HTTP 轮询会取到它并走同一闸门作废（含 ack）。
+        if (DropIfStale(DeliveryFreshness.StampOf(c), c.FileDeliver ? "relay-file" : "relay-text", c.Id,
+                $"realtime={c.Realtime} len={c.Text.Length} names={c.FileNames.Length}"))
+        {
+            MarkClipApplied(c.Id);
+            return;
         }
         // 文件投递（手机「+」选的图片/文件，2026-11-28 修复）：
         // **必须在这里立刻下载投递**，不能交给轮询——此前是「先登记已处理再 return」，
@@ -1343,6 +1435,12 @@ public sealed class TrayContext : ApplicationContext
     private async Task DeliverRelayFilesAsync(RelayClip c)
     {
         if (!MarkClipApplied(c.Id))
+        {
+            return;
+        }
+        // 二次判龄：从「收到帧」到「真正开始下载」之间可能已经耗掉不少时间
+        //（通道链串行尝试 + 局域网试探），过时就不再下载、也不再交回轮询。
+        if (DropIfStale(DeliveryFreshness.StampOf(c), "relay-file", c.Id, $"names={c.FileNames.Length}"))
         {
             return;
         }
@@ -1699,6 +1797,62 @@ public sealed class TrayContext : ApplicationContext
     }
 
     /// <summary>
+    /// 当前生效的过时窗口（毫秒）。总开关关闭或秒数配成 0 时返回 0，
+    /// 表示「永不过期」（等价于回滚到旧的补投行为）。
+    /// </summary>
+    private int StaleWindowMs =>
+        _settings.DropStaleDeliveries ? Math.Max(0, _settings.StaleDeliveryWindowSeconds) * 1000 : 0;
+
+    /// <summary>当前 UTC 毫秒时间戳（与手机端 Date.now() 同一量纲）。</summary>
+    private static long NowMs() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+    /// <summary>
+    /// 过时投递闸门：判定 + 记账 + 日志。
+    ///
+    /// 返回 true 表示该帧已过期，调用方**必须只 ack / 登记，不得再注入或下载**。
+    /// 判定规则集中在 <see cref="DeliveryFreshness"/>，本方法只负责副作用，
+    /// 避免四处的调用点各写一套阈值（AGENTS §9 去重）。
+    /// </summary>
+    private bool DropIfStale(long stampMs, string kind, long id, string detail)
+    {
+        var window = StaleWindowMs;
+        if (window <= 0)
+        {
+            return false; // 闸门关闭：保持旧行为
+        }
+        var now = NowMs();
+        if (!DeliveryFreshness.IsStale(stampMs, now, window))
+        {
+            return false;
+        }
+        var age = DeliveryFreshness.AgeMs(stampMs, now);
+        // 隐私约定不变：只记 id / 年龄 / 文件名数量，绝不记录文字内容
+        Log($"[过时丢弃] id={id} age={age / 1000}s kind={kind} {detail}");
+        NotifyStaleDropped();
+        return true;
+    }
+
+    /// <summary>
+    /// 「已丢弃过时消息」气泡：60 秒内最多一次，把这段时间累计的条数一次说清。
+    /// 用 <see cref="UiNotify"/> 而非 <see cref="Notify"/>：中继推送路径跑在后台线程，
+    /// 直接调托盘图标会抛跨线程异常。
+    /// </summary>
+    private void NotifyStaleDropped()
+    {
+        _staleDroppedCount++;
+        var now = DateTime.UtcNow;
+        if ((now - _staleNoticeAtUtc).TotalSeconds < 60)
+        {
+            return;
+        }
+        _staleNoticeAtUtc = now;
+        var count = _staleDroppedCount;
+        _staleDroppedCount = 0;
+        UiNotify("已丢弃过时消息",
+            $"{count} 条超过 {_settings.StaleDeliveryWindowSeconds} 秒的旧内容已作废，未补传");
+    }
+
+    /// <summary>
     /// 补偿重放失败：静默 + 指数退避（1,2,4,8,16,32 秒上限），成功一次即清零。
     /// 2026-11-26 实测：换网瞬间每 0.5 秒重试一次，日志被同一个错误刷屏几千行，
     /// 白白占 CPU 与磁盘。投递帧在手机端队列里不会丢，晚几秒重试完全没影响。
@@ -1877,8 +2031,7 @@ public sealed class TrayContext : ApplicationContext
     /// 切换「云端文件到达时自动打开取件页」（2026-12-01，默认开）。
     /// 关闭后仍可从菜单手动「打开云端取件页」，只是不再自动弹浏览器抢焦点。
     /// </summary>
-    private void ToggleAutoOpenCloud()
-    {
+    private void ToggleAutoOpenCloud()    {
         _settings.AutoOpenCloudPage = !_settings.AutoOpenCloudPage;
         _autoOpenCloudItem.Checked = _settings.AutoOpenCloudPage;
         _settings.Save();
@@ -1889,6 +2042,320 @@ public sealed class TrayContext : ApplicationContext
         Log($"云端自动打开取件页 -> {_settings.AutoOpenCloudPage}");
     }
 
+    // ===== 语音输入（2026-12-07 定稿：单进程内嵌）=====
+    //
+    // 用户要求「一个托盘图标、一个程序」，因此语音回到本进程内实现。
+    // 前提：必须以**非打包（绿色单文件）**方式运行 —— 实测 MSIX 打包进程里
+    // 麦克风被拒（E_ACCESSDENIED）、全局钩子回调被静默丢弃，
+    // 详见 docs\开发说明书.md §5.5 与 §6。打包形态下本菜单会明确提示不可用。
+
+    /// <summary>语音输入总开关：装/卸钩子、热键与识别链路。</summary>
+    private void ToggleVoiceInput()
+    {
+        if (_dictation is not null)
+        {
+            StopVoiceInput();
+            _settings.VoiceInputEnabled = false;
+            _settings.Save();
+            _voiceItem.Checked = false;
+            Notify("语音输入已关闭", "鼠标中键恢复原来的功能");
+            return;
+        }
+
+        _settings.VoiceInputEnabled = true;
+        _settings.Save();
+        _voiceItem.Checked = StartVoiceInput();
+    }
+
+    /// <summary>
+    /// 装配并启动语音链路。返回是否成功。
+    /// 失败原因一律落日志 + 气泡，绝不静默。
+    /// </summary>
+    private bool StartVoiceInput()
+    {
+        try
+        {
+            StopVoiceInput(); // 幂等
+
+            // 打包形态下麦克风与全局钩子都不可用，直接告知，避免用户以为坏了
+            if (IsPackagedRun())
+            {
+                Notify("语音输入无法在安装版中使用",
+                    "安装版受系统限制拿不到麦克风与鼠标钩子。请改用绿色版 PengchuanTray.exe");
+                Log("语音输入：检测到打包形态运行，拒绝启动（麦克风/钩子会被系统拒绝）");
+                return false;
+            }
+
+            var modelRoot = _settings.ResolveVoiceModelDir();
+            _modelStore = new VoiceInput.Infrastructure.ModelStore(modelRoot, Log);
+
+            var recognizer = new VoiceInput.Infrastructure.SherpaRecognizer(
+                Path.Combine(_modelStore.ModelDirectory, "model.int8.onnx"),
+                Path.Combine(_modelStore.ModelDirectory, "tokens.txt"),
+                Math.Clamp(Environment.ProcessorCount - 1, 2, 8));
+            recognizer.SetLanguage(_settings.VoiceLanguage);
+
+            var sink = new VoiceInput.Infrastructure.TextInjectorSink
+            {
+                SendKeyKind = _settings.VoiceSendKey,
+            };
+
+            _indicator = new VoiceInput.Infrastructure.VoiceIndicator(Log);
+
+            var controller = new VoiceInput.Application.DictationController(
+                new VoiceInput.Infrastructure.WasapiAudioSource(),
+                new VoiceInput.Infrastructure.SileroVadGate(_modelStore.VadModelPath),
+                recognizer, sink, Log)
+            {
+                ToggleMode = _settings.VoiceTriggerMode == AppSettings.VoiceModeToggle,
+                AddTrailingSpace = _settings.VoiceAddTrailingSpace,
+                MaxSeconds = _settings.VoiceMaxSeconds,
+                SendArmWindowMs = _settings.VoiceSendArmWindowMs,
+            };
+            controller.StateChanged += OnVoiceStateChanged;
+            controller.Completed += OnDictationCompleted;
+            _dictation = controller;
+
+            // 鼠标：中键长按说话 + 双击左键发送
+            var gesture = new VoiceInput.Infrastructure.LowLevelMouseGestureSource(
+                controller.OnGesture, Log)
+            {
+                HoldThresholdMs = _settings.VoiceHoldThresholdMs,
+                ToggleMode = _settings.VoiceTriggerMode == AppSettings.VoiceModeToggle,
+                TakeOverMiddleClick = _settings.VoiceTakeOverMiddleClick,
+                IsSendArmed = () => _settings.VoiceSendOnDoubleClick && controller.IsSendArmed(),
+            };
+            gesture.Install();
+            _gesture = gesture;
+
+            // 键盘兜底：中键被别的程序（如 Scribe）抢走时仍能用
+            if (_settings.HasFallbackKey && TryParseKey(_settings.VoiceFallbackKey, out var talkVk))
+            {
+                var talk = new VoiceInput.Infrastructure.HotkeyTrigger(
+                    talkVk, controller.OnGesture, Log)
+                {
+                    HoldThresholdMs = _settings.VoiceHoldThresholdMs,
+                    ToggleMode = _settings.VoiceTriggerMode == AppSettings.VoiceModeToggle,
+                };
+                talk.Install();
+                _talkHotkey = talk;
+            }
+            if (!string.IsNullOrWhiteSpace(_settings.VoiceSendHotkey)
+                && TryParseKey(_settings.VoiceSendHotkey, out var sendVk))
+            {
+                var send = new VoiceInput.Infrastructure.HotkeyTrigger(
+                    sendVk, _ => controller.SendKeyExplicitly(), Log) { ToggleMode = true };
+                send.Install();
+                _sendHotkey = send;
+            }
+
+            Log($"语音输入已启动：鼠标钩子={gesture.IsInstalled} 说话键={_settings.VoiceFallbackKey} "
+                + $"发送键={_settings.VoiceSendHotkey} 模式={_settings.VoiceTriggerMode} "
+                + $"模型={( _modelStore.IsReady ? "就绪" : "缺失")} 目录={_modelStore.ModelDirectory}");
+
+            if (!_modelStore.IsReady)
+            {
+                Notify("语音模型缺失",
+                    $"缺少 {string.Join('、', _modelStore.MissingFiles)}，请放到 {_modelStore.ModelDirectory}");
+            }
+            if (Process.GetProcessesByName("Scribe").Length > 0)
+            {
+                Log("检测到 Scribe：它也会抢鼠标中键，建议改用说话键");
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log($"语音输入启动失败：{ex.GetType().Name}: {ex.Message}");
+            Notify("语音输入启动失败", ex.Message);
+            StopVoiceInput();
+            return false;
+        }
+    }
+
+    /// <summary>拆除语音链路：先摘钩子再释放模型（顺序关键，回调不能打到已释放对象）。</summary>
+    private void StopVoiceInput()
+    {
+        var talk = _talkHotkey;
+        _talkHotkey = null;
+        try { talk?.Dispose(); } catch { /* 退出路径忽略 */ }
+
+        var send = _sendHotkey;
+        _sendHotkey = null;
+        try { send?.Dispose(); } catch { /* 同上 */ }
+
+        var gesture = _gesture;
+        _gesture = null;
+        try { gesture?.Dispose(); } catch { /* 同上 */ }
+
+        var indicator = _indicator;
+        _indicator = null;
+        try { indicator?.Dispose(); } catch { /* 同上 */ }
+
+        var controller = _dictation;
+        _dictation = null;
+        if (controller is not null)
+        {
+            controller.StateChanged -= OnVoiceStateChanged;
+            controller.Completed -= OnDictationCompleted;
+            try { controller.Dispose(); } catch { /* 同上 */ }
+        }
+    }
+
+    /// <summary>状态变化 → 指示器。这是用户能看见「正在听」的唯一反馈，必须有。</summary>
+    private void OnVoiceStateChanged(VoiceInput.Domain.DictationState state)
+    {
+        switch (state)
+        {
+            case VoiceInput.Domain.DictationState.Recording:
+                _indicator?.ShowListening();
+                break;
+            case VoiceInput.Domain.DictationState.Decoding:
+                _indicator?.ShowDecoding();
+                break;
+            case VoiceInput.Domain.DictationState.Idle:
+                // Idle 由 Completed 决定显示什么，这里不急着隐藏
+                break;
+        }
+    }
+
+    /// <summary>识别结果：成功显示「已输入」并自动消失；失败显示原因并兜底剪贴板。</summary>
+    private void OnDictationCompleted(VoiceInput.Application.DictationOutcome outcome)
+    {
+        if (outcome.Ok)
+        {
+            _indicator?.ShowResult(true, "已输入");
+            return;
+        }
+        if (!string.IsNullOrEmpty(outcome.Text))
+        {
+            try { Clipboard.SetDataObject(outcome.Text, true); } catch { /* 剪贴板被占用 */ }
+        }
+        _indicator?.ShowResult(false, string.IsNullOrEmpty(outcome.Reason) ? "没识别出内容" : outcome.Reason, 2200);
+    }
+
+    /// <summary>当前是否以 MSIX 打包形态运行（该形态下语音不可用）。</summary>
+    private static bool IsPackagedRun()
+    {
+        try
+        {
+            var length = 0;
+            return GetCurrentPackageFullName(ref length, null) != 15700;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int GetCurrentPackageFullName(ref int packageFullNameLength, System.Text.StringBuilder? name);
+
+    /// <summary>切换触发模式：按住说话 / 按一下开始结束（立即生效，无需重启）。</summary>
+    private void ToggleVoiceMode()
+    {
+        var toggle = _settings.VoiceTriggerMode != AppSettings.VoiceModeToggle;
+        _settings.VoiceTriggerMode = toggle ? AppSettings.VoiceModeToggle : AppSettings.VoiceModeHold;
+        _settings.Save();
+        _voiceModeItem.Checked = toggle;
+
+        if (_dictation is not null) { _dictation.ToggleMode = toggle; }
+        if (_gesture is not null) { _gesture.ToggleMode = toggle; }
+        if (_talkHotkey is not null) { _talkHotkey.ToggleMode = toggle; }
+
+        Notify(toggle ? "已改为「按一下开始/结束」" : "已改为「按住说话」",
+            toggle ? "按一下中键开始，再按一下结束" : "长按中键说话，松开出字");
+        Log($"语音触发模式 -> {_settings.VoiceTriggerMode}");
+    }
+
+    /// <summary>把配置里的键名（"F8" / "ScrollLock"）转成虚拟键码。</summary>
+    private static bool TryParseKey(string name, out int virtualKey)
+    {
+        virtualKey = 0;
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+        if (Enum.TryParse<Keys>(name.Trim(), ignoreCase: true, out var keys))
+        {
+            virtualKey = (int)keys;
+            return virtualKey != 0;
+        }
+        return int.TryParse(name.Trim(), out virtualKey) && virtualKey is > 0 and < 256;
+    }
+
+    /// <summary>菜单打开时同步语音项的勾选状态（开关/模式）。</summary>
+    private void RefreshVoiceMenuState()
+    {
+        try
+        {
+            _voiceItem.Checked = _dictation is not null;
+            _voiceModeItem.Checked = _settings.VoiceTriggerMode == AppSettings.VoiceModeToggle;
+        }
+        catch
+        {
+            // 刷新失败不影响菜单可用
+        }
+    }
+
+    /// <summary>语音输入诊断：把「到底卡在哪一环」直接摆给用户看。</summary>
+    private void ShowVoiceDiagnostics()
+    {
+        var lines = new List<string>();
+        lines.Add($"运行形态：{(IsPackagedRun() ? "MSIX 安装版（语音不可用）" : "绿色版（语音可用）")}");
+        lines.Add($"语音状态：{(_dictation is null ? "未开启" : "已开启")}");
+        lines.Add($"触发模式：{_settings.VoiceTriggerMode}（阈值 {_settings.VoiceHoldThresholdMs}ms）");
+        lines.Add($"说话热键：{_settings.VoiceFallbackKey}    发送热键：{_settings.VoiceSendHotkey}");
+
+        if (_gesture is not null)
+        {
+            var (buttons, middle, injected, _) = _gesture.Diagnostics;
+            lines.Add($"鼠标钩子：{(_gesture.IsInstalled ? "已安装" : "未安装")}");
+            lines.Add($"收到按钮事件：{buttons}（中键 {middle}，注入通道 {injected}）");
+            if (buttons == 0)
+            {
+                lines.Add("⚠ 一个事件都没收到：中键可能被其他程序（如 Scribe）抢先吞掉，请改用热键");
+            }
+        }
+        else
+        {
+            lines.Add("鼠标钩子：未安装");
+        }
+
+        lines.Add($"模型：{(_modelStore?.IsReady == true ? "就绪" : "未就绪")}");
+        if (_modelStore is not null)
+        {
+            lines.Add($"目录：{_modelStore.ModelDirectory}");
+        }
+        var scribe = Process.GetProcessesByName("Scribe").Length > 0;
+        lines.Add($"Scribe 运行中：{(scribe ? "是（会抢鼠标中键）" : "否")}");
+
+        var text = string.Join(Environment.NewLine, lines);
+        Log("[语音诊断] " + text.Replace(Environment.NewLine, " | "));
+        MessageBox.Show(text, "语音输入诊断", MessageBoxButtons.OK,
+            scribe || _dictation is null ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+    }
+
+    /// <summary>打开模型目录（放模型、便于排查）。</summary>
+    private void OpenVoiceFolder()
+    {
+        var dir = _settings.ResolveVoiceModelDir();
+        try
+        {
+            if (Directory.Exists(dir))
+            {
+                OpenFolder(dir);
+            }
+            else
+            {
+                Notify("模型目录不存在", dir);
+            }
+        }
+        catch (Exception ex)
+        {
+            Notify("打不开目录", ex.Message);
+        }
+    }
     private void ToggleAutoOpen()
     {
         _settings.AutoOpenBrowser = !_settings.AutoOpenBrowser;
@@ -2606,10 +3073,12 @@ public sealed class TrayContext : ApplicationContext
     {
         try
         {
-            var ctx = SynchronizationContext.Current;
+            // 优先用构造时缓存的 UI 上下文：后台线程的 Current 是 null，
+            // 只用 Current 会让所有「后台来的通知」静默消失（真机踩过）。
+            var ctx = SynchronizationContext.Current ?? _uiContext;
             if (ctx is null)
             {
-                // 没有 UI 上下文（例如自检模式）：退化为日志，不抛异常
+                // 完全没有 UI 上下文（例如自检模式）：退化为日志，不抛异常
                 Log($"通知：{title} — {text}");
                 return;
             }

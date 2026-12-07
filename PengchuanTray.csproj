@@ -34,10 +34,10 @@
     <Copyright>Copyright (c) 2026 ailinkfree</Copyright>
     <NeutralLanguage>zh-Hans</NeutralLanguage>
     <RepositoryUrl>https://github.com/carlhtzuo666/pengchuan-tray</RepositoryUrl>
-    <Version>0.2.31</Version>
-    <AssemblyVersion>0.2.31.0</AssemblyVersion>
-    <FileVersion>0.2.31.0</FileVersion>
-    <InformationalVersion>0.2.31</InformationalVersion>
+    <Version>0.4.0</Version>
+    <AssemblyVersion>0.4.0.0</AssemblyVersion>
+    <FileVersion>0.4.0.0</FileVersion>
+    <InformationalVersion>0.4.0</InformationalVersion>
 
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <PublishSingleFile>true</PublishSingleFile>
@@ -75,6 +75,17 @@
 
   <ItemGroup>
     <PackageReference Include="QRCoder" Version="1.6.0" />
+    <!--
+      语音输入内嵌（2026-12-07 定稿：单进程单图标）。
+
+      用户要求「一个托盘图标、一个程序」，因此语音与传输同进程。
+      前提：以**绿色单文件（非打包）**方式运行 —— 实测 MSIX 打包进程里麦克风被拒
+      （E_ACCESSDENIED）、全局钩子回调被静默丢弃，详见 docs\开发说明书.md §5.5/§6。
+      打包形态下「语音输入」菜单会明确提示不可用，不会静默失效。
+    -->
+    <PackageReference Include="org.k2fsa.sherpa.onnx" Version="1.13.8" />
+    <PackageReference Include="org.k2fsa.sherpa.onnx.runtime.win-x64" Version="1.13.8" />
+    <PackageReference Include="NAudio.Wasapi" Version="3.1.0" />
   </ItemGroup>
 
 </Project>
