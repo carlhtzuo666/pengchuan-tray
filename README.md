@@ -38,14 +38,26 @@ dotnet build -c Release
 发布：
 
 ```powershell
-# 框架依赖单文件（体积小，需要 .NET 10 Desktop Runtime）
-dotnet publish PengchuanTray.csproj -c Release -r win-x64 --self-contained false `
-  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o dist/framework
-
-# 自包含单文件（体积大，目标机零依赖）
-dotnet publish PengchuanTray.csproj -c Release -r win-x64 --self-contained true `
-  -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -o dist/self-contained
+# 唯一发布形态：自包含 + 原生库外置（免装 .NET，且不在 %TEMP% 解压）
+# 自动完成：publish → 签名 → 生成校验清单 → 打包 zip
+pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1
 ```
+
+产物：`dist\PengchuanTray-<版本>-x64.zip`（约 56 MB），内含
+`PengchuanTray.exe` + `onnxruntime.dll` + `sherpa-onnx-c-api.dll` + `使用说明.txt` + `SHA256SUMS.txt`。
+
+> **为什么只有一个版本**（2026-12-07 实测决策）：过去发「标准版 / 兼容版 / 完整包」，
+> 是因为自包含版曾比框架依赖版大很多。现在 ASR 原生库占了大头，各形态的 zip 下载量
+> 分别是 15.1 MB（依赖 .NET）/ 56.1 MB（自包含单文件）/ 61.9 MB（232 文件松散）/ **56.4 MB（当前形态）**，
+> 差距只有几 MB；而前两种各有一个真实失败点：要装 .NET 10、或启动时解压到 `%TEMP%`（EDR 敏感，
+> 也正是旧「兼容版」要绕开的东西）。当前形态同时消掉这两个失败点、下载量几乎不变，故只发这一个。
+>
+> 手工发布等价命令（仅供排查，正常用上面的脚本）：
+> ```powershell
+> dotnet publish PengchuanTray.csproj -c Release -r win-x64 --self-contained true `
+>   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=false `
+>   -p:EnableCompressionInSingleFile=true -p:DebugType=none -o dist/release
+> ```
 
 > 也可以用 `publish.ps1`（会调用 PATH 上的 `dotnet`）。
 

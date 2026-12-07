@@ -1,25 +1,36 @@
 param(
-  [switch]$SkipSign,
-  [switch]$SelfContainedOnly
+  [switch]$SkipSign
 )
 
-# Build, sign and package the tray helper for distribution.
+# Build, sign and package the ONE distributable variant of the tray helper.
 #
-# Why: an unsigned exe is reported by Defender / SmartScreen / enterprise EDR
-# as "unknown publisher / security risk" and gets blocked. This script produces
-# a signed artifact plus a checksum file, so the delivered file is installable.
+# Why exactly one variant (2026-12-07 decision):
+#   Measured download sizes (zip) of every shape we used to ship:
+#     framework-dependent single file  15.1 MB   (needs .NET 10 Desktop Runtime)
+#     self-contained single file       56.1 MB   (extracts everything to %TEMP%)
+#     self-contained loose, 232 files  61.9 MB
+#     self-contained + natives beside  56.4 MB   <- chosen
+#   The old split existed because self-contained used to be much bigger. Now the
+#   native ASR libraries dominate, so the shapes differ by only a few MB, while
+#   two real failure modes remain for users:
+#     * framework-dependent => must install .NET 10 Desktop Runtime first;
+#     * single-file bundling => extracts into %TEMP%, which enterprise EDR
+#       (Sentinel etc.) flags; that is exactly what the old "compatible"
+#       variant was invented to dodge.
+#   Shipping the chosen shape removes BOTH problems at the same download size,
+#   so the separate "standard" and "compatible" variants are gone.
 #
-# Steps:
-#   1. publish (framework-dependent + self-contained single file)
-#   2. Authenticode-sign every produced exe (unless -SkipSign)
-#   3. clear Mark-of-the-Web (Zone.Identifier) so Windows does not show the
-#      "Windows protected your PC" block for the copied file
-#   4. zip + SHA256SUMS.txt for verification by the recipient
+# Output: dist\<version>\ and dist\PengchuanTray-<version>-x64.zip containing
+#   PengchuanTray.exe        self-contained, signed
+#   onnxruntime.dll          native, loaded from beside the exe (no extraction)
+#   sherpa-onnx-c-api.dll    native, same
+#   <usage>.txt              end-user instructions
+#   SHA256SUMS.txt           integrity values for IT
 #
 # Notes:
-#   * Pure ASCII on purpose (Windows PowerShell 5.1 decodes non-BOM UTF-8 as GBK).
-#   * Signing needs scripts\make-cert.ps1 to have been run once, or a real
-#     certificate (SignPath / commercial OV) supplied through -Pfx.
+#   * Pure ASCII on purpose: Windows PowerShell 5.1 decodes non-BOM UTF-8 as GBK,
+#     which mangles Chinese literals and breaks Join-Path.
+#   * Chinese display names are built from code points for the same reason.
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -34,9 +45,8 @@ if (-not (Test-Path $dotnet)) {
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = '1'
 $env:DOTNET_NOLOGO = '1'
 
-# Stop any running tray instance before publishing. A tray started through the
-# dotnet host keeps PengchuanTray.dll locked, and MSBuild then fails with
-# MSB3027 "file is locked by .NET Host" after 10 retries.
+# A tray started through the dotnet host keeps PengchuanTray.dll locked and
+# MSBuild then fails with MSB3027 "file is locked by .NET Host".
 function Stop-RunningTray {
   $stopped = 0
   Get-Process -Name 'PengchuanTray' -ErrorAction SilentlyContinue | ForEach-Object {
@@ -53,113 +63,85 @@ function Stop-RunningTray {
 }
 Stop-RunningTray
 
-$stamp = Get-Date -Format 'yyyyMMdd'
-$outRoot = Join-Path $root "dist\release-$stamp"
+# Version comes from the csproj (single source of truth, no duplicated literal).
+[xml]$proj = Get-Content (Join-Path $root 'PengchuanTray.csproj')
+$version = ($proj.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1)
+if (-not $version) { throw 'cannot read <Version> from PengchuanTray.csproj' }
+
+$outRoot = Join-Path $root "dist\$version"
+if (Test-Path $outRoot) { Remove-Item $outRoot -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $outRoot | Out-Null
 
-function Publish-Variant([string]$name, [bool]$selfContained) {
-  $out = Join-Path $outRoot $name
-  # `$null = &` swallows dotnet's stdout so it does not leak into this function's
-  # return value (a bare `& ...` would make the caller's array contain dotnet
-  # log lines, which broke Join-Path with "Cannot find drive ...").
-  $null = & $dotnet publish (Join-Path $root 'PengchuanTray.csproj') `
-    -c Release -r win-x64 `
-    "--self-contained:$($selfContained.ToString().ToLowerInvariant())" `
-    -p:PublishSingleFile=true `
-    -p:IncludeNativeLibrariesForSelfExtract=false `
-    -p:EnableCompressionInSingleFile=$($selfContained.ToString().ToLowerInvariant()) `
-    -p:DebugType=none `
-    -o $out
-  # Check the produced file instead of $LASTEXITCODE: a preceding pipeline can
-  # leave $LASTEXITCODE stale, which produced false "publish failed" errors.
-  $exe = Join-Path $out 'PengchuanTray.exe'
-  if (-not (Test-Path $exe)) { throw "publish produced no exe for $name" }
-  Copy-Item (Join-Path $root 'scripts\start-tray-dotnet.cmd') $out -Force
-  return $out
+Write-Host "== publish $version (self-contained, natives beside exe) =="
+# -p:IncludeNativeLibrariesForSelfExtract=false keeps onnxruntime / sherpa beside
+# the exe instead of unpacking them to %TEMP% at startup. That is the single most
+# important flag for enterprise EDR; do not turn it back on.
+# `$null = &` swallows dotnet stdout so it does not leak into this scope.
+$null = & $dotnet publish (Join-Path $root 'PengchuanTray.csproj') `
+  -c Release -r win-x64 `
+  --self-contained true `
+  -p:PublishSingleFile=true `
+  -p:IncludeNativeLibrariesForSelfExtract=false `
+  -p:EnableCompressionInSingleFile=true `
+  -p:DebugType=none `
+  -o $outRoot
+
+$exe = Join-Path $outRoot 'PengchuanTray.exe'
+if (-not (Test-Path $exe)) { throw "publish produced no exe in $outRoot" }
+$natives = @('onnxruntime.dll', 'sherpa-onnx-c-api.dll')
+foreach ($n in $natives) {
+  if (-not (Test-Path (Join-Path $outRoot $n))) {
+    throw "publish did not emit $n beside the exe (self-extract flag changed?)"
+  }
 }
-
-<#
-  Compatible build: exe and dll side by side (PublishSingleFile=false), plus a
-  launcher script. Purpose: corporate EDR (Sentinel Agent etc.) blocks direct
-  execution of a custom exe; loading the same dll through Microsoft-signed
-  dotnet.exe works. This is the only launch path verified to work on a machine
-  where Sentinel blocks the exe (2026-10-29).
-
-  NOTE: this file must stay pure ASCII. Windows PowerShell 5.1 decodes a
-  non-BOM UTF-8 script as GBK, which mangles any Chinese literal (including
-  Chinese file names) and breaks Join-Path. The Chinese display names are
-  applied by copying from the ASCII source names below.
-#>
-function Publish-Compatible {
-  $out = Join-Path $outRoot 'compatible'
-  # `$null = &` swallows dotnet stdout so it does not leak into the return value.
-  $null = & $dotnet publish (Join-Path $root 'PengchuanTray.csproj') `
-    -c Release -r win-x64 --self-contained false `
-    -p:PublishSingleFile=false `
-    -p:DebugType=none `
-    -o $out
-  # 用产物文件判断成败，不用 $LASTEXITCODE（可能被前面的管道污染）
-  $dll = Join-Path $out 'PengchuanTray.dll'
-  if (-not (Test-Path $dll)) { throw 'compatible publish produced no dll' }
-
-  # Source files are ASCII-named; rename to the Chinese display names users see.
-  # Chinese names are built from Unicode code points so this script stays pure
-  # ASCII (PowerShell 5.1 would otherwise mangle the literals on a GBK console).
-  #   launcher: "launch Tiechuan assistant.cmd"  (U+542F U+52A8 U+8D34 U+4F20 U+52A9 U+624B)
-  #   readme  : "compatible edition usage.txt"   (U+517C U+5BB9 U+7248 U+4F7F U+7528 U+8BF4 U+660E)
-  $launcherName = [string]::Concat([char]0x542F, [char]0x52A8, [char]0x8D34, [char]0x4F20,
-    [char]0x52A9, [char]0x624B, '.cmd')
-  $readmeName = [string]::Concat([char]0x517C, [char]0x5BB9, [char]0x7248, [char]0x4F7F,
-    [char]0x7528, [char]0x8BF4, [char]0x660E, '.txt')
-
-  Copy-Item (Join-Path $root 'scripts\launcher-compatible.cmd') (Join-Path $out $launcherName) -Force
-  Copy-Item (Join-Path $root 'scripts\readme-compatible.txt') (Join-Path $out $readmeName) -Force
-  return $out
-}
-
-Write-Host '== publish =='
-$variants = @()
-if (-not $SelfContainedOnly) { $variants += ,@('framework', (Publish-Variant 'framework' $false)) }
-$variants += ,@('self-contained', (Publish-Variant 'self-contained' $true))
-$variants += ,@('compatible', (Publish-Compatible))
 
 if (-not $SkipSign) {
   Write-Host '== sign =='
-  foreach ($v in $variants) {
-    $exe = Join-Path $v[1] 'PengchuanTray.exe'
-    if (-not (Test-Path $exe)) { continue }
-    & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\sign-tray.ps1') -Path $exe
-    if ($LASTEXITCODE -ne 0) { throw "sign failed for $($v[0])" }
-  }
+  & pwsh -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\sign-tray.ps1') -Path $exe
+  if ($LASTEXITCODE -ne 0) { throw 'sign failed' }
+  $sig = Get-AuthenticodeSignature -LiteralPath $exe
+  Write-Host "   signature: $($sig.Status)  subject: $($sig.SignerCertificate.Subject)"
+  if ($sig.Status -ne 'Valid') { throw "signature not valid: $($sig.Status)" }
 }
 else {
-  Write-Host '== sign skipped (artifacts stay UNSIGNED and will be flagged by antivirus) =='
+  Write-Host '== sign skipped (artifact stays UNSIGNED and will be flagged by antivirus) =='
 }
+
+# End-user instructions. Copied as bytes from an ASCII-named source so this
+# script contains no non-ASCII literal; display name is built from code points:
+#   U+4F7F U+7528 U+8BF4 U+660E  => "usage instructions"
+$usageName = [string]::Concat([char]0x4F7F, [char]0x7528, [char]0x8BF4, [char]0x660E, '.txt')
+Copy-Item (Join-Path $root 'scripts\readme-single.txt') (Join-Path $outRoot $usageName) -Force
 
 Write-Host '== clear Mark-of-the-Web =='
 Get-ChildItem $outRoot -Recurse -File | ForEach-Object {
   try { Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue } catch { }
 }
 
+Write-Host '== checksums =='
+$sums = Join-Path $outRoot 'SHA256SUMS.txt'
+$lines = @()
+Get-ChildItem $outRoot -Recurse -File | Sort-Object Name | ForEach-Object {
+  $lines += "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+}
+# Must be UTF-8 WITH BOM, not ASCII: one of the filenames is Chinese, and
+# -Encoding ASCII silently turns it into "????.txt", which makes the checksum
+# file useless for verification. BOM keeps it readable by certutil / notepad.
+[System.IO.File]::WriteAllLines($sums, $lines, (New-Object System.Text.UTF8Encoding($true)))
+
 Write-Host '== package =='
-$zipPath = Join-Path $root "dist\PengchuanTray-$stamp.zip"
+$zipName = "PengchuanTray-$version-x64.zip"
+$zipPath = Join-Path $root "dist\$zipName"
 if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 Compress-Archive -Path (Join-Path $outRoot '*') -DestinationPath $zipPath -CompressionLevel Optimal
 try { Unblock-File -LiteralPath $zipPath -ErrorAction SilentlyContinue } catch { }
 
-$sums = Join-Path $outRoot 'SHA256SUMS.txt'
-$lines = @()
-Get-ChildItem $outRoot -Recurse -File | Sort-Object FullName | ForEach-Object {
-  $rel = $_.FullName.Substring($outRoot.Length + 1)
-  $lines += "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $rel"
-}
-Set-Content -Path $sums -Value $lines -Encoding ASCII
-
+$zipMb = [math]::Round((Get-Item $zipPath).Length / 1MB, 1)
 Write-Host ''
 Write-Host "Artifacts : $outRoot"
-Write-Host "Zip       : $zipPath"
+Write-Host "Zip       : $zipPath  ($zipMb MB)"
 Write-Host "Checksums : $sums"
 Write-Host ''
-Write-Host 'Verify a file with:'
-Write-Host "  Get-FileHash -Algorithm SHA256 <file>"
-Write-Host "  Get-AuthenticodeSignature <file>   # expect Status=Valid"
+Write-Host 'Verify:'
+Write-Host '  Get-AuthenticodeSignature .\PengchuanTray.exe   # expect Status=Valid'
+Write-Host '  Get-FileHash -Algorithm SHA256 .\PengchuanTray.exe'

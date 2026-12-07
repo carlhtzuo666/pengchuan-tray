@@ -1,3 +1,37 @@
+## [0.4.3] - 2026-12-07
+
+**发布形态收敛为单一版本**，并改用自签名证书签名后分发。
+
+### 变更
+
+- `scripts/build-release.ps1` 重写：只产出一个形态
+  **自包含 + 原生库外置**（`--self-contained true` + `PublishSingleFile=true`
+  \+ `IncludeNativeLibrariesForSelfExtract=false` + `EnableCompressionInSingleFile=true`）。
+  流程：publish → 签名 → 校验清单 → zip，一步到底。
+- 删除 `Publish-Variant`（framework / self-contained 两形态）与 `Publish-Compatible`，
+  以及只被它们使用的 `scripts/launcher-compatible.cmd`、`scripts/readme-compatible.txt`。
+- 新增 `scripts/readme-single.txt` → 打进发布包作为「使用说明.txt」
+  （含安装、安全提示、语音输入用法、手机互传、卸载、日志位置）。
+- 校验清单改用 **UTF-8 带 BOM** 写出：原来用 `-Encoding ASCII`，
+  把中文文件名 `使用说明.txt` 写成 `????.txt`，校验清单直接失效。
+- 发布包已用 `signing\tray-code-signing.pfx` 签名（`CN=Tiechuan Assistant`，Status=Valid）。
+
+### 为什么只发一个版本（实测数据，zip = 真实下载量）
+
+| 形态 | 文件数 | zip 下载量 | 要装 .NET 10 | 启动解压到 %TEMP% |
+|---|---|---|---|---|
+| 框架依赖单文件（旧标准版） | 1 | 15.1 MB | ✅ 要 | ✅ 会 |
+| 自包含单文件 | 1 | 56.1 MB | ❌ | ✅ 会 |
+| 自包含松散 | 232 | 61.9 MB | ❌ | ❌ |
+| **自包含 + 原生库外置（当前）** | **3** | **56.4 MB** | ❌ | ❌ |
+
+结论：各形态下载量差距已缩到几 MB（ASR 原生库占大头），而「要装 .NET 10」和
+「解压到 %TEMP%（EDR 敏感）」是两个真实失败点。当前形态同时消掉两者，下载量几乎不变，
+所以「兼容版」「完整包」都不再有存在理由。
+
+### 站点
+
+下载中心从「三选一 + 一句话选版本」改成单一入口，并说明自签名提示与校验值位置。
 ## [0.4.2] - 2026-12-07
 
 **删除国内镜像兜底**（用户要求）：模型下载只认自有 CDN。
