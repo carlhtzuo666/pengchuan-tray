@@ -6,6 +6,35 @@
 
 > 说明：0.2.12–0.2.31 的改动记录散落在 `HANDOFF` 与 git log 中，本文件自 0.2.32 起恢复维护。
 
+## [0.4.1] - 2026-12-07
+
+新增「下载模型」菜单 + **模型下载改用国内源**（GitHub 在国内不可达，彻底移除）。
+
+### 新增
+
+- 托盘菜单「语音输入：下载模型」：一键下载 155 MB 模型 → 自动解压 → 校验，
+  进度直接显示在菜单项文字上（`下载模型 42%`），完成后气泡提示。已就绪时该菜单变为
+  「模型已就绪」并打开模型目录。
+- 设置项 `voiceModelBaseUrl`：模型下载基址，默认 `https://share.ailinkfree.com/t/models/`。
+- `scripts/upload-voice-model.ps1`：把模型上传到自有 CDN 的辅助脚本（coscli / coscmd / tcb）。
+
+### 下载源（按优先级回落）
+
+1. **自有 CDN**（`share.ailinkfree.com/t/models/sensevoice.tar.bz2` + `silero_vad.onnx`）
+   —— 未上传时 404，自动跳过；
+2. **国内镜像 hf-mirror** —— 直接取 `model.int8.onnx` + `tokens.txt`；
+3. Silero VAD 再单独回落 `hf-mirror/csukuangfj/vad`，都失败则跳过（只失去静音裁剪）。
+
+> ⚠ 镜像上只有 2025-09-09「粤语增强」版，中英混说明显劣于官方 2024-07-17
+> （实测：`function/async/unit` 被识别成「方UCTION/ASYNK/UNIQUE」）。
+> 因此镜像只是兜底，主源必须是自有 CDN，且需上传 2024-07-17 版。
+
+### 性能
+
+`ModelStore.DownloadAsync` 由单流改为 **8 段并行 Range 下载**，断点续传粒度为分片；
+不支持 Range 或文件 < 8 MB 时退回单流。实测国内镜像 **226 MB / 41 秒 ≈ 5.5 MB/s**
+（单流约 0.5 MB/s）。
+
 ## [0.4.0] - 2026-12-07
 
 **单进程单图标定稿** + 语音状态可见化。用户反馈两点：长按中键看不到语音标识、出现两个贴传图标。

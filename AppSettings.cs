@@ -354,6 +354,19 @@ public sealed class AppSettings
     public string VoiceModelDir { get; set; } = @"D:\PengchuanTray\models";
 
     /// <summary>
+    /// 语音模型的下载基址（自有 CDN，以 / 结尾）。
+    ///
+    /// 默认指向 `https://share.ailinkfree.com/t/models/`：
+    /// 需要在该目录放两个文件 —— `sensevoice.tar.bz2`（整包，含 model.int8.onnx + tokens.txt）
+    /// 与 `silero_vad.onnx`。未上传前会 404，程序自动回落到国内镜像 hf-mirror，
+    /// 因此「先上线、后上传」也不会阻塞用户。
+    ///
+    /// 为什么不用 GitHub：国内基本不可达（2026-12-07 用户明确要求）。
+    /// 留空则只用国内镜像。
+    /// </summary>
+    public string VoiceModelBaseUrl { get; set; } = "https://share.ailinkfree.com/t/models/";
+
+    /// <summary>
     /// 备用触发键（键盘），默认关闭。
     ///
     /// 为什么需要它（2026-12-06 实测）：Scribe 等程序也装 WH_MOUSE_LL 且 suppress=true，

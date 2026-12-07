@@ -283,6 +283,10 @@ public sealed class TrayContext : ApplicationContext
     private readonly ToolStripMenuItem _voiceModelItem;
     /// <summary>语音输入诊断菜单项（钩子是否收到事件、模型是否就绪）</summary>
     private readonly ToolStripMenuItem _voiceDiagItem;
+    /// <summary>「下载模型」菜单项（首次使用的一键入口）</summary>
+    private readonly ToolStripMenuItem _voiceDownloadItem;
+    /// <summary>模型下载进行中标志：防止重复点击并发下载</summary>
+    private bool _voiceModelDownloading;
 
     /// <summary>语音用例编排器；未开启时为 null</summary>
     private VoiceInput.Application.DictationController? _dictation;
@@ -367,6 +371,7 @@ public sealed class TrayContext : ApplicationContext
         _voiceModeItem = new ToolStripMenuItem("语音输入：按一下开始/结束", null, (_, _) => ToggleVoiceMode());
         _voiceModelItem = new ToolStripMenuItem("语音输入：打开模型目录", null, (_, _) => OpenVoiceFolder());
         _voiceDiagItem = new ToolStripMenuItem("语音输入：诊断", null, (_, _) => ShowVoiceDiagnostics());
+        _voiceDownloadItem = new ToolStripMenuItem("语音输入：下载模型", null, (_, _) => DownloadVoiceModel());
 
         var menu = new ContextMenuStrip();
         menu.Items.Add(_statusItem);
@@ -402,6 +407,7 @@ public sealed class TrayContext : ApplicationContext
         menu.Items.Add(_voiceItem);
         menu.Items.Add(_voiceModeItem);
         menu.Items.Add(_voiceModelItem);
+        menu.Items.Add(_voiceDownloadItem);
         menu.Items.Add(_voiceDiagItem);
         // 打开菜单时刷新勾选状态（进程可能被外部关掉）
         menu.Opening += (_, _) => RefreshVoiceMenuState();
@@ -2087,7 +2093,7 @@ public sealed class TrayContext : ApplicationContext
             }
 
             var modelRoot = _settings.ResolveVoiceModelDir();
-            _modelStore = new VoiceInput.Infrastructure.ModelStore(modelRoot, Log);
+            _modelStore = new VoiceInput.Infrastructure.ModelStore(modelRoot, _settings.VoiceModelBaseUrl, Log);
 
             var recognizer = new VoiceInput.Infrastructure.SherpaRecognizer(
                 Path.Combine(_modelStore.ModelDirectory, "model.int8.onnx"),
@@ -2291,6 +2297,15 @@ public sealed class TrayContext : ApplicationContext
         {
             _voiceItem.Checked = _dictation is not null;
             _voiceModeItem.Checked = _settings.VoiceTriggerMode == AppSettings.VoiceModeToggle;
+
+            // 下载项：已就绪时改成「模型已就绪」并保持可点（点了会打开目录）；
+            // 下载中不改文字，否则会把进度覆盖掉
+            if (!_voiceModelDownloading)
+            {
+                var store = _modelStore;
+                var ready = store?.IsReady == true;
+                _voiceDownloadItem.Text = ready ? "语音输入：模型已就绪" : "语音输入：下载模型";
+            }
         }
         catch
         {
@@ -2334,6 +2349,85 @@ public sealed class TrayContext : ApplicationContext
         Log("[语音诊断] " + text.Replace(Environment.NewLine, " | "));
         MessageBox.Show(text, "语音输入诊断", MessageBoxButtons.OK,
             scribe || _dictation is null ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+    }
+
+    /// <summary>
+    /// 一键下载语音模型（2026-12-07 新增）。
+    ///
+    /// 这是「首次使用」的唯一门槛：模型 155 MB（解压后 228 MB）不在安装包里，
+    /// 以前只能靠用户自己找地址下载，等于功能不可用。现在菜单点一下就完成
+    /// 下载 + 解压 + 校验，进度直接显示在菜单项文字上。
+    ///
+    /// 走并行分段下载（见 ModelStore.DownloadAsync）：GitHub 对单连接限速很低，
+    /// 单流要几十分钟，8 段并行实测 51 秒。
+    /// </summary>
+    private async void DownloadVoiceModel()
+    {
+        if (_voiceModelDownloading)
+        {
+            Notify("模型正在下载中", "请稍候，进度显示在菜单项上");
+            return;
+        }
+
+        var store = _modelStore ??= new VoiceInput.Infrastructure.ModelStore(
+            _settings.ResolveVoiceModelDir(), Log);
+
+        if (store.IsReady)
+        {
+            Notify("语音模型已就绪", store.ModelDirectory);
+            OpenVoiceFolder();
+            return;
+        }
+
+        _voiceModelDownloading = true;
+        _voiceDownloadItem.Enabled = false;
+        var missing = string.Join('、', store.MissingFiles);
+        Notify("开始下载语音模型",
+            $"缺失 {missing}；约 155 MB，下载完成后自动解压，请保持网络畅通");
+        Log($"语音模型下载开始：目标={store.ModelDirectory} 缺失=[{missing}]");
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            var lastPercent = -1;
+            // Progress 在 UI 线程创建，回调会自动回到 UI 线程，可直接改菜单文字
+            var progress = new Progress<double>(p =>
+            {
+                var percent = (int)Math.Round(p * 100);
+                if (percent == lastPercent)
+                {
+                    return;
+                }
+                lastPercent = percent;
+                _voiceDownloadItem.Text = $"语音输入：下载模型 {percent}%";
+            });
+
+            var ok = await Task.Run(() => store.EnsureAsync(progress, CancellationToken.None));
+            sw.Stop();
+
+            if (ok)
+            {
+                Notify("语音模型下载完成", "现在可以长按中键说话了");
+                Log($"语音模型下载完成，耗时 {sw.Elapsed.TotalSeconds:F0}s，目录={store.ModelDirectory}");
+            }
+            else
+            {
+                Notify("语音模型下载失败", "请检查网络后重试；也可手动下载后放进模型目录");
+                Log($"语音模型下载失败（EnsureAsync 返回 false），耗时 {sw.Elapsed.TotalSeconds:F0}s");
+            }
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            Notify("语音模型下载失败", ex.Message);
+            Log($"语音模型下载异常：{ex.GetType().Name}: {ex.Message}");
+        }
+        finally
+        {
+            _voiceModelDownloading = false;
+            _voiceDownloadItem.Enabled = true;
+            RefreshVoiceMenuState();
+        }
     }
 
     /// <summary>打开模型目录（放模型、便于排查）。</summary>
