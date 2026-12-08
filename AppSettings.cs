@@ -245,6 +245,19 @@ public sealed class AppSettings
                         loaded.PcQrId = DeriveStableQrId();
                         loaded.Save();
                     }
+
+                    // v7 迁移（2026-12-08）：双击发送武装窗口 4 秒 → 5 秒。
+                    // 老配置里存的 4000 就是旧默认值（用户无从自定义到 4 秒这个具体数），
+                    // 因此按「未改过」处理，一并升到 5000；其它值视为用户自定义，保持不动。
+                    if (loaded.SettingsVersion < 7)
+                    {
+                        loaded.SettingsVersion = 7;
+                        if (loaded.VoiceSendArmWindowMs == 4000)
+                        {
+                            loaded.VoiceSendArmWindowMs = 5000;
+                        }
+                        loaded.Save();
+                    }
                     return loaded;
                 }
             }
@@ -332,11 +345,15 @@ public sealed class AppSettings
     /// </summary>
     public bool VoiceTakeOverMiddleClick { get; set; }
 
-    /// <summary>是否允许「双击左键 = 发送」（默认开启，仅在 4 秒武装窗口内且前台窗口未变时生效）。</summary>
+    /// <summary>是否允许「双击左键 = 发送」（默认开启，仅在 5 秒武装窗口内且前台窗口未变时生效）。</summary>
     public bool VoiceSendOnDoubleClick { get; set; } = true;
 
-    /// <summary>双击左键的武装窗口（毫秒），默认 4000。</summary>
-    public int VoiceSendArmWindowMs { get; set; } = 4000;
+    /// <summary>
+    /// 双击左键的武装窗口（毫秒），默认 5000。
+    /// 2026-12-08 由 4000 调整为 5000：实测用户说完一段话后，思考/移光标常超过 4 秒，
+    /// 4 秒窗口偏紧导致「明明双击了却没发送」。窗口过长又会误发，5 秒是折中值。
+    /// </summary>
+    public int VoiceSendArmWindowMs { get; set; } = 5000;
 
     /// <summary>发送键种类，见 VoiceSendKey* 常量。</summary>
     public string VoiceSendKey { get; set; } = VoiceSendKeyEnter;

@@ -2157,6 +2157,7 @@ public sealed class TrayContext : ApplicationContext
 
             Log($"语音输入已启动：鼠标钩子={gesture.IsInstalled} 说话键={_settings.VoiceFallbackKey} "
                 + $"发送键={_settings.VoiceSendHotkey} 模式={_settings.VoiceTriggerMode} "
+                + $"双击发送窗口={_settings.VoiceSendArmWindowMs}ms "
                 + $"模型={( _modelStore.IsReady ? "就绪" : "缺失")} 目录={_modelStore.ModelDirectory}");
 
             if (!_modelStore.IsReady)

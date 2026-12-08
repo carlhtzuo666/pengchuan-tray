@@ -67,7 +67,7 @@ internal sealed class DictationController : IDisposable
     public int ReleaseAfterIdleMinutes { get; set; } = 10;
 
     /// <summary>「双击左键发送」的武装窗口（毫秒）。</summary>
-    public int SendArmWindowMs { get; set; } = 4000;
+    public int SendArmWindowMs { get; set; } = 5000;
 
     /// <summary>当前状态（只读快照）。</summary>
     public DictationState State
