@@ -3,8 +3,49 @@
 本文件用于申请 [SignPath Foundation](https://signpath.org) 的**开源项目免费代码签名**，并记录接入步骤。
 
 > 申请入口：<https://signpath.org/apply>（官方资格条件：<https://signpath.org/terms.html>）  
-> 状态：**待提交（2026-12-12 复核）**。审核通过后按「接入步骤」配置 GitHub Secrets/Variables 即可自动签名。  
+> 状态：**材料已就绪，待维护者本人提交（2026-12-12 复核）**。  
 > 提交前必读 §八：当前发布物仍是**自签名**，用户侧会被 SmartScreen 拦截，已有缓解方案。
+
+---
+
+## 零、提交速查（照着填，2 分钟）
+
+**唯一无法代劳的原因**：申请页是 HubSpot 表单 + hCaptcha，需要你的姓名、邮箱与人工验证，
+必须本人提交。其余内容下面可直接复制。
+
+打开 <https://signpath.org/apply>，按下表填：
+
+| 字段 | 直接填这个 |
+|---|---|
+| Project Name * | `PengchuanTray` |
+| Repository URL * | `https://github.com/carlhtzuo666/pengchuan-tray` |
+| Homepage URL * | `https://carlhtzuo666.github.io/pengchuan-tray/` |
+| Download URL | `https://share.ailinkfree.com/t/download/PengchuanTray-0.4.5-x64.zip` |
+| Privacy Policy URL | `https://github.com/carlhtzuo666/pengchuan-tray/blob/main/PRIVACY.md` |
+| Wikipedia URL | 留空 |
+| Tagline * | `A lightweight Windows tray helper for local-network file transfer with an Android/HarmonyOS phone, with fully offline speech-to-text input.` |
+| Category * | `Productivity` |
+| Description * | 复制 §二「English」里的 Description 段落 |
+| Reputation * | 复制 §六「Reputation 可直接粘贴」段落 |
+| Maintainer Type | `Individual maintainer(s)` |
+| Build System * | `GitHub Actions` |
+| First Name / Last Name * | 你的姓名 |
+| Email * | 你的邮箱（接收审核结果） |
+| Company Name | 留空（个人） |
+| Primary Discovery Channel * | 如实选（例如 `Organic search`） |
+| Code of Conduct 勾选 * | **必须勾** |
+| 数据处理同意 * | **必须勾** |
+
+提交前 30 秒自查（都已就绪，供你确认）：
+
+| 项 | 证据 |
+|---|---|
+| 公开 CI 能构建出发布包 | `.github/workflows/build.yml` 已跑通：run `48952344737`（sha `ad9061d`）全步骤 success |
+| 许可证 OSI 认可、无商业双授权 | `LICENSE` = MIT |
+| 无专有组件 | `THIRD_PARTY.md`（依赖全为 Apache-2.0 / MIT） |
+| 已发布可执行程序 | v0.1.0 / v0.1.2 / v0.1.3 GitHub Releases + 当前 0.4.5 官网包 |
+| 签名政策章节 | README「Code signing policy」（已按事实改写） |
+| 隐私政策可访问 | `https://share.ailinkfree.com/privacy.html` 返回 200 |
 
 ---
 
@@ -161,8 +202,8 @@ A：不需要；启动器仅作为**未签名/未上架**场景的兜底。
 |---|---|
 | Project Name* | `PengchuanTray` |
 | Repository URL* | `https://github.com/carlhtzuo666/pengchuan-tray` |
-| Homepage URL* | `https://github.com/carlhtzuo666/pengchuan-tray` |
-| Download URL | `https://github.com/carlhtzuo666/pengchuan-tray/releases/latest`（该 Release 说明已注明使用 SignPath Foundation 签名） |
+| Homepage URL* | `https://carlhtzuo666.github.io/pengchuan-tray/` |
+| Download URL | `https://share.ailinkfree.com/t/download/PengchuanTray-0.4.5-x64.zip`（当前在分发的版本；GitHub Releases 里另有 v0.1.x 历史包） |
 | Privacy Policy URL | `https://github.com/carlhtzuo666/pengchuan-tray/blob/main/PRIVACY.md` |
 | Wikipedia URL (optional) | 留空 |
 | Tagline* | `A lightweight Windows tray helper that discovers your phone over mDNS and transfers files on the local network.` |
@@ -189,11 +230,15 @@ PengchuanTray is a small open-source Windows tray utility for local-network file
 ### Reputation 可直接粘贴（英文，如实版）
 
 ```
-New open-source project, first public release on 2026-10-24.
+Open-source project, first public release on 2026-10-24, actively maintained since
+(58 public CI runs; latest release 0.4.5).
 - Source repository: https://github.com/carlhtzuo666/pengchuan-tray
-- Release: https://github.com/carlhtzuo666/pengchuan-tray/releases/tag/v0.1.0
-- Public CI build: https://github.com/carlhtzuo666/pengchuan-tray/actions
-No download statistics or third-party media coverage yet; the full source, build workflow and release artifacts are public for verification.
+- Public CI build (green): https://github.com/carlhtzuo666/pengchuan-tray/actions
+- Releases: https://github.com/carlhtzuo666/pengchuan-tray/releases
+- Current download (project website): https://share.ailinkfree.com/t/download/PengchuanTray-0.4.5-x64.zip
+- Project page: https://carlhtzuo666.github.io/pengchuan-tray/
+No download statistics or third-party media coverage yet; the full source, the GitHub Actions
+workflow that produces the release package, and the release artifacts are public for verification.
 ```
 
 > 说明：SignPath 对可执行程序会看“可验证的声誉”。新项目可能被要求积累下载量/社区讨论后再申请；若被拒，可先积累 GitHub star/Release 下载量，或改用 Certum 开源证书。
@@ -256,6 +301,9 @@ No download statistics or third-party media coverage yet; the full source, build
   ⚠ 旧 workflow 用的是 `IncludeNativeLibrariesForSelfExtract=true`（原生库打进单文件、启动解压到 %TEMP%），
   那正是 EDR 最敏感的行为，**不要改回去**。
 - 新增 `THIRD_PARTY.md`（依赖与许可证清单），供 SignPath 审查「无专有组件」时直接引用。
+- **实证**：新 `build.yml` 已在 `main` 上跑通（run `48952344737`，sha `ad9061d`）：
+  Publish（自包含 + 原生库外置）→ 校验原生库存在 → 组装包 → 上传 artifact 全部 success；
+  签名与 Release 两步按设计跳过（SignPath 变量未配置）。这满足 SignPath「可验证构建」的硬门槛。
 
 ### 8.5 提交申请前必须注意
 
