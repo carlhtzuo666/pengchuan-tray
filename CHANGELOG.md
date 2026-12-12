@@ -1,3 +1,49 @@
+## [0.5.0] - 2026-12-12
+
+**接入 LocalSend 协议（PC 端）**：装了 LocalSend 的手机 / 电脑可以直接把文件发给贴传电脑端。
+
+### 背景
+
+LocalSend 是 AirDrop 替代的事实标准（GitHub 10 万+ star）。接入后贴传从"自家生态"变成
+"开放生态的一个节点"：iPhone、Mac、Linux、Android 上装 LocalSend 的用户无需装贴传，
+就能在「附近设备」里看到本机并直接发文件。
+
+按用户决定：PC 端先做完整互传；手机端只做"发送方"（客户端 TLS 有支持，服务端 TLS 有风险），
+接收方向仍走贴传自有协议。
+
+### 新增
+
+- `LocalSend/LocalSendProtocol.cs`：协议 v2.2 数据契约（announce / register / prepare-upload / upload）
+- `LocalSend/LocalSendCertificate.cs`：自签名 HTTPS 证书的生成与持久化，fingerprint=SHA-256(DER)
+- `LocalSend/LocalSendServer.cs`：TcpListener + SslStream 自建 HTTPS 服务（最小 HTTP/1.1 解析），
+  会话 / token 校验 / 流式落盘 / sha256 校验 / 重名自动加序号 / 文件名净化防目录穿越
+- `LocalSend/LocalSendService.cs`：多播发现（224.0.0.167:53317）+ 向对端 register 的双向发现
+- 托盘菜单：「LocalSend 互传（附近设备可发给我）」「打开 LocalSend 接收目录」
+- `AppSettings`：`LocalSendEnabled` / `LocalSendAlias` / `LocalSendSaveDir`
+- 收到文件弹气泡提示；换网（NetworkAddressChanged）时重新广播
+
+### 关键实现决策
+
+- **不用 HttpListener**：它做 HTTPS 需要 netsh 预绑定证书 + 管理员权限，而托盘是 asInvoker。
+  改用 TcpListener + SslStream，只需进程持有证书私钥，零管理员、零新依赖。
+- **证书必须经 PFX 重新加载**：`CertificateRequest.CreateSelfSigned` 得到的私钥是临时密钥，
+  Windows Schannel 拒绝做服务端握手（实测报 "the platform does not support ephemeral keys"）。
+  必须 `X509CertificateLoader.LoadPkcs12FromFile(..., PersistKeySet)` 让私钥落进密钥容器。
+- **不周期性广播**（全局 §16）：只在启动、换网、用户开开关时各广播一次。
+
+### 修复
+
+- 插入 LocalSend 设置项时误把 `ResolvedDownloadFolder` 的 `[JsonIgnore]` 顶给了
+  `LocalSendEnabled`，导致该开关既不读取也不保存（表现为别名正确、开关恒为 false）。
+  已把 `[JsonIgnore]` 归还给三个计算属性。
+
+### 验证
+
+- 协议级（真实 LocalSendServer + 模拟客户端，17 项断言全过）：HTTPS 握手、register 回传、
+  info、prepare-upload 分配 session/token、upload 落盘与内容一致、重名加序号、
+  错 token→403、sha256 不符→422 且不留残文件。
+- 装机实测：0.5.0 签名版安装后开启开关，`0.0.0.0:53317` 监听、
+  `https://127.0.0.1:53317/api/localsend/v2/info` 返回正确别名/协议/指纹、多播已加入网卡。
 ## [0.4.5] - 2026-12-12
 
 **解决 SmartScreen 拦截**（用户侧缓解）+ 收敛 CI 流程 + 补齐 SignPath 申请材料。

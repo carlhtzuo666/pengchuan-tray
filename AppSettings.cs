@@ -123,6 +123,31 @@ public sealed class AppSettings
     /// <summary>没有发现手机时，「接收文件」是否自动改为打开云端取件页</summary>
     public bool FallbackToCloudPage { get; set; } = true;
 
+    // ===== LocalSend 互传（2026-12-12）=====
+
+    /// <summary>是否开启 LocalSend 接收端（默认关闭，用户手动打开）。</summary>
+    public bool LocalSendEnabled { get; set; }
+
+    /// <summary>在附近设备里显示的名称（空则用计算机名）。</summary>
+    public string LocalSendAlias { get; set; } = string.Empty;
+
+    /// <summary>LocalSend 收到的文件保存目录（空则用 下载\贴传\LocalSend）。</summary>
+    public string LocalSendSaveDir { get; set; } = string.Empty;
+
+    [JsonIgnore]
+    /// <summary>实际生效的显示名：空则回落到「贴传 - 计算机名」。</summary>
+    public string ResolvedLocalSendAlias =>
+        string.IsNullOrWhiteSpace(LocalSendAlias)
+            ? $"贴传 - {Environment.MachineName}"
+            : LocalSendAlias.Trim();
+
+    [JsonIgnore]
+    /// <summary>实际生效的保存目录：空则回落到「下载\贴传\LocalSend」。</summary>
+    public string ResolvedLocalSendSaveDir =>
+        string.IsNullOrWhiteSpace(LocalSendSaveDir)
+            ? Path.Combine(DefaultDownloadFolder(), "LocalSend")
+            : LocalSendSaveDir;
+
     [JsonIgnore]
     public string ResolvedDownloadFolder =>
         string.IsNullOrWhiteSpace(DownloadFolder)

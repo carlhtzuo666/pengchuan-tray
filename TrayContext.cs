@@ -283,6 +283,14 @@ public sealed class TrayContext : ApplicationContext
     private readonly ToolStripMenuItem _voiceModelItem;
     /// <summary>语音输入诊断菜单项（钩子是否收到事件、模型是否就绪）</summary>
     private readonly ToolStripMenuItem _voiceDiagItem;
+    // ===== LocalSend 互传（2026-12-12）=====
+    /// <summary>「LocalSend 互传」总开关菜单项</summary>
+    private readonly ToolStripMenuItem _localSendItem;
+    /// <summary>「打开 LocalSend 接收目录」菜单项</summary>
+    private readonly ToolStripMenuItem _localSendFolderItem;
+    /// <summary>LocalSend 服务（发现 + HTTPS 接收端）；未开启时为 null</summary>
+    private LocalSend.LocalSendService? _localSend;
+
     /// <summary>「下载模型」菜单项（首次使用的一键入口）</summary>
     private readonly ToolStripMenuItem _voiceDownloadItem;
     /// <summary>模型下载进行中标志：防止重复点击并发下载</summary>
@@ -373,6 +381,10 @@ public sealed class TrayContext : ApplicationContext
         _voiceDiagItem = new ToolStripMenuItem("语音输入：诊断", null, (_, _) => ShowVoiceDiagnostics());
         _voiceDownloadItem = new ToolStripMenuItem("语音输入：下载模型", null, (_, _) => DownloadVoiceModel());
 
+        // LocalSend 互传：开启后任何装了 LocalSend 的手机/电脑都能把文件直接发到本机
+        _localSendItem = new ToolStripMenuItem("LocalSend 互传（附近设备可发给我）", null, (_, _) => ToggleLocalSend());
+        _localSendFolderItem = new ToolStripMenuItem("打开 LocalSend 接收目录", null, (_, _) => OpenLocalSendFolder());
+
         var menu = new ContextMenuStrip();
         menu.Items.Add(_statusItem);
         menu.Items.Add(_healthItem);
@@ -408,6 +420,9 @@ public sealed class TrayContext : ApplicationContext
         menu.Items.Add(_voiceModeItem);
         menu.Items.Add(_voiceModelItem);
         menu.Items.Add(_voiceDownloadItem);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(_localSendItem);
+        menu.Items.Add(_localSendFolderItem);
         menu.Items.Add(_voiceDiagItem);
         // 打开菜单时刷新勾选状态（进程可能被外部关掉）
         menu.Opening += (_, _) => RefreshVoiceMenuState();
@@ -521,6 +536,13 @@ public sealed class TrayContext : ApplicationContext
         {
             _voiceItem.Checked = StartVoiceInput();
         }
+        // 恢复 LocalSend 接收端：开过就继续让附近设备能发文件过来
+        Log($"[设置] LocalSendEnabled={_settings.LocalSendEnabled} "
+            + $"别名={_settings.ResolvedLocalSendAlias} 目录={_settings.ResolvedLocalSendSaveDir}");
+        if (_settings.LocalSendEnabled)
+        {
+            _localSendItem.Checked = StartLocalSend();
+        }
     }
 
     /// <summary>
@@ -537,6 +559,8 @@ public sealed class TrayContext : ApplicationContext
         _discovery.ClearStale();
         // 清空后立即探一轮，不必等下一个 tick；探测内部有 8 秒限流
         _ = _discovery.ProbeHttpAsync();
+        // LocalSend：换网后重新广播，否则新网段里的设备看不到我们
+        _localSend?.Announce();
     }
 
     private void OnPhoneChanged(DiscoveredPhone? phone)
@@ -2431,6 +2455,96 @@ public sealed class TrayContext : ApplicationContext
         }
     }
 
+    // ===== LocalSend 互传（2026-12-12）=====
+    //
+    // 为什么接：LocalSend 是 AirDrop 替代的事实标准（GitHub 10 万+ star）。
+    // 开启后任何装了 LocalSend 的手机/电脑都能在「附近设备」里看到本机并直接发文件，
+    // 不需要装贴传 App —— 这是把贴传接入开放生态，而不是只服务自家用户。
+    //
+    // 实现见 LocalSend/：多播发现 + 自建 HTTPS 接收端（TcpListener+SslStream，
+    // 不用 HttpListener 是因为它做 HTTPS 需要管理员 + netsh 绑定证书）。
+
+    /// <summary>LocalSend 开关：开则监听 53317 接收附近设备发来的文件。</summary>
+    private void ToggleLocalSend()
+    {
+        if (_localSend is not null)
+        {
+            StopLocalSend();
+            _settings.LocalSendEnabled = false;
+            _settings.Save();
+            _localSendItem.Checked = false;
+            Notify("LocalSend 互传已关闭", "附近设备将看不到本机");
+            return;
+        }
+        _settings.LocalSendEnabled = true;
+        _settings.Save();
+        _localSendItem.Checked = StartLocalSend();
+    }
+
+    /// <summary>启动 LocalSend 接收端；返回是否成功。</summary>
+    private bool StartLocalSend()
+    {
+        try
+        {
+            StopLocalSend();
+            var service = new LocalSend.LocalSendService(
+                LocalSend.LocalSendProtocol.DefaultPort,
+                _settings.ResolvedLocalSendAlias,
+                _settings.ResolvedLocalSendSaveDir,
+                Log,
+                (path, alias) => UiNotify("收到文件", $"{alias} 发来 {Path.GetFileName(path)}"));
+
+            if (!service.Start())
+            {
+                Notify("LocalSend 启动失败", "端口 53317 可能被占用，或防火墙阻止；详见托盘日志");
+                return false;
+            }
+
+            _localSend = service;
+            Log($"LocalSend 已开启：别名={_settings.ResolvedLocalSendAlias} "
+                + $"保存={_settings.ResolvedLocalSendSaveDir} 指纹={service.Fingerprint[..12]}…");
+            Notify("LocalSend 互传已开启",
+                "装了 LocalSend 的手机/电脑现在能在「附近设备」里看到本机并直接发文件");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log($"LocalSend 启动异常：{ex.GetType().Name}: {ex.Message}");
+            Notify("LocalSend 启动失败", ex.Message);
+            StopLocalSend();
+            return false;
+        }
+    }
+
+    /// <summary>关闭 LocalSend：释放 53317 端口与多播成员身份。</summary>
+    private void StopLocalSend()
+    {
+        var service = _localSend;
+        _localSend = null;
+        if (service is null)
+        {
+            return;
+        }
+        try { service.Dispose(); } catch { /* 退出路径忽略 */ }
+        Log("LocalSend 已关闭");
+    }
+
+    /// <summary>打开 LocalSend 接收目录（并顺手补上菜单项的勾选态）。</summary>
+    private void OpenLocalSendFolder()
+    {
+        _localSendItem.Checked = _localSend is not null;
+        var dir = _settings.ResolvedLocalSendSaveDir;
+        try
+        {
+            Directory.CreateDirectory(dir);
+            OpenFolder(dir);
+        }
+        catch (Exception ex)
+        {
+            Notify("打不开接收目录", ex.Message);
+        }
+    }
+
     /// <summary>打开模型目录（放模型、便于排查）。</summary>
     private void OpenVoiceFolder()
     {
@@ -3251,6 +3365,7 @@ public sealed class TrayContext : ApplicationContext
             // 已注销或从未注册成功，忽略
         }
         _discovery.Dispose();
+        StopLocalSend(); // 先关 LocalSend 端口，再放其它资源
         _relay?.Dispose();
         _phone.Dispose();
         _icon.Visible = false;
