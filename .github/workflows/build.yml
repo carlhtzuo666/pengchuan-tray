@@ -27,66 +27,54 @@ jobs:
       - name: Restore
         run: dotnet restore PengchuanTray.csproj
 
-      # 框架依赖单文件：体积小，需要目标机安装 .NET 10 Desktop Runtime
-      - name: Publish (framework-dependent, single file)
+      # 唯一发布形态（2026-12-07 定稿，与 scripts/build-release.ps1 完全一致）：
+      #   自包含（免装 .NET） + 原生库外置（启动不解压到 %TEMP%，规避企业 EDR 拦截）
+      # 注意 IncludeNativeLibrariesForSelfExtract=false 是关键，不要改回 true：
+      # 改回后 onnxruntime/sherpa 会被解压到 %TEMP%，正是 EDR 最敏感的行为。
+      - name: Publish (self-contained, natives beside exe)
         run: >
           dotnet publish PengchuanTray.csproj -c Release -r win-x64
-          --self-contained false -p:PublishSingleFile=true
-          -p:IncludeNativeLibrariesForSelfExtract=true -o dist/framework
+          --self-contained true
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=false
+          -p:EnableCompressionInSingleFile=true
+          -p:DebugType=none
+          -o dist/release
 
-      # 自包含单文件：目标机零依赖，体积较大（待签名的主要产物）
-      - name: Publish (self-contained, single file)
-        run: >
-          dotnet publish PengchuanTray.csproj -c Release -r win-x64
-          --self-contained true -p:PublishSingleFile=true
-          -p:EnableCompressionInSingleFile=true -o dist/self-contained
-
-      # 把 dotnet 启动器随框架依赖版一起发布（Smart App Control 兜底）
-      - name: Copy dotnet launcher
+      - name: Verify publish output
         shell: pwsh
-        run: Copy-Item scripts/start-tray-dotnet.cmd dist/framework/ -Force
+        run: |
+          if (-not (Test-Path 'dist/release/PengchuanTray.exe')) { throw 'publish produced no exe' }
+          foreach ($n in @('onnxruntime.dll', 'sherpa-onnx-c-api.dll')) {
+            if (-not (Test-Path (Join-Path 'dist/release' $n))) {
+              throw "missing native library beside exe: $n (IncludeNativeLibrariesForSelfExtract changed?)"
+            }
+          }
 
-      # 未签名产物会被杀软/企业 EDR 拦截，这里明确写清原因与正解
+      # 未签名产物会被 SmartScreen / 企业 EDR 拦截，这里写清原因与正解
       - name: Add unsigned-artifact notice
         shell: pwsh
         run: |
           @'
           未签名测试版说明
           ================
-          本目录中的 exe 未做 Authenticode 签名，Windows Defender / SmartScreen /
-          企业 EDR 会提示「存在安全隐患」并可能直接拦截，这是未签名的正常表现。
-          - 仅供内部测试使用，不要分发给终端用户。
-          - 正式分发请使用已签名的 Release 产物（配置 SignPath 变量后打 v* tag 生成）。
-          - 校验签名：Get-AuthenticodeSignature .\PengchuanTray.exe  （期望 Status=Valid）
-          - 校验哈希：与同目录 SHA256SUMS.txt 比对
-          - 仍被拦截时：用同目录「启动贴传助手.cmd」经微软签名的 dotnet 宿主启动。
-          '@ | Set-Content -Path dist/framework/unsigned-build-notice.txt -Encoding UTF8
-          Copy-Item dist/framework/unsigned-build-notice.txt dist/self-contained/ -Force
+          本目录中的 exe 未做 Authenticode 签名，Windows SmartScreen 会提示
+          「未知发布者 / 已保护你的电脑」并可能阻止运行，这是未签名的正常表现。
+          - 仅供内部测试，不要分发给终端用户。
+          - 正式分发请用配置了 SignPath 变量后打 v* tag 生成的已签名产物。
+          - 校验签名：Get-AuthenticodeSignature .\PengchuanTray.exe
+          - 解除网络标记可避免 SmartScreen 拦截：右键本目录 → 属性 → 解除锁定，
+            或运行同目录「首次运行-解除锁定.cmd」。
+          '@ | Set-Content -Path dist/release/unsigned-build-notice.txt -Encoding UTF8
 
-      # 逐文件校验和，便于接收方核对
-      - name: Generate checksums
-        shell: pwsh
-        run: |
-          $files = Get-ChildItem dist/framework, dist/self-contained -Recurse -File | Sort-Object FullName
-          $lines = foreach ($f in $files) {
-            $rel = $f.FullName -replace [regex]::Escape("$PWD\"), ''
-            "$((Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $rel"
-          }
-          $lines | Set-Content -Path dist/SHA256SUMS.txt -Encoding ASCII
-
-      - name: Upload unsigned framework build
-        id: upload-framework
+      # 签名前先把它作为 artifact 上传，SignPath 需要 artifact-id
+      - name: Upload unsigned exe for signing
+        id: upload-unsigned
         uses: actions/upload-artifact@v4
         with:
-          name: unsigned-framework
-          path: dist/framework/**
-
-      - name: Upload unsigned self-contained exe
-        id: upload-self-contained
-        uses: actions/upload-artifact@v4
-        with:
-          name: unsigned-self-contained
-          path: dist/self-contained/PengchuanTray.exe
+          name: unsigned-exe
+          path: dist/release/PengchuanTray.exe
+          retention-days: 3
 
       # ------------------------------------------------------------------
       # SignPath Foundation 开源签名（审核通过后启用）
@@ -113,23 +101,51 @@ jobs:
           project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
           signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
           artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
-          github-artifact-id: ${{ steps.upload-self-contained.outputs.artifact-id }}
+          github-artifact-id: ${{ steps.upload-unsigned.outputs.artifact-id }}
           wait-for-completion: true
           output-artifact-directory: signed
 
-      - name: Upload signed exe
+      - name: Apply signed exe
         if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'signed/PengchuanTray.exe')) { throw 'SignPath produced no signed exe' }
+          Copy-Item 'signed/PengchuanTray.exe' 'dist/release/PengchuanTray.exe' -Force
+          $sig = Get-AuthenticodeSignature 'dist/release/PengchuanTray.exe'
+          Write-Host "signature: $($sig.Status) / $($sig.SignerCertificate.Subject)"
+          if ($sig.Status -ne 'Valid') { throw "signature not valid: $($sig.Status)" }
+
+      # 组装发布包：与本地 build-release.ps1 保持一致的文件集合
+      - name: Assemble package
+        shell: pwsh
+        run: |
+          Copy-Item 'scripts/readme-single.txt' 'dist/release/使用说明.txt' -Force
+          Copy-Item 'scripts/unblock-first.cmd' 'dist/release/首次运行-解除锁定.cmd' -Force
+          $lines = Get-ChildItem 'dist/release' -File |
+            Where-Object { $_.Name -ne 'SHA256SUMS.txt' } |
+            Sort-Object Name |
+            ForEach-Object { "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)" }
+          # 校验清单必须 UTF-8 带 BOM：含中文文件名，ASCII 会写成 ???? 导致失效
+          [System.IO.File]::WriteAllLines(
+            (Join-Path 'dist/release' 'SHA256SUMS.txt'), $lines,
+            (New-Object System.Text.UTF8Encoding($true)))
+          $version = ([xml](Get-Content PengchuanTray.csproj)).Project.PropertyGroup.Version |
+            Where-Object { $_ } | Select-Object -First 1
+          Compress-Archive -Path 'dist/release/*' -DestinationPath "dist/PengchuanTray-$version-x64.zip" -Force
+          Get-ChildItem dist -Filter '*.zip' | Format-Table Name, Length
+
+      - name: Upload package
         uses: actions/upload-artifact@v4
         with:
-          name: signed-self-contained
-          path: signed/PengchuanTray.exe
+          name: release-package
+          path: dist/PengchuanTray-*-x64.zip
+          retention-days: 14
 
-      # 只有签名成功的 tag 构建才创建 Release
+      # 只有签名成功的 tag 构建才创建 Release（未签名的包不进 Release）
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNPATH_PROJECT_SLUG != ''
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            signed/PengchuanTray.exe
+          files: dist/PengchuanTray-*-x64.zip
           generate_release_notes: true
           fail_on_unmatched_files: true

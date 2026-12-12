@@ -3,7 +3,8 @@
 本文件用于申请 [SignPath Foundation](https://signpath.org) 的**开源项目免费代码签名**，并记录接入步骤。
 
 > 申请入口：<https://signpath.org/apply>（官方资格条件：<https://signpath.org/terms.html>）  
-> 状态：待申请（2026-10）。审核通过后按「接入步骤」配置 GitHub Secrets/Variables 即可自动签名。
+> 状态：**待提交（2026-12-12 复核）**。审核通过后按「接入步骤」配置 GitHub Secrets/Variables 即可自动签名。  
+> 提交前必读 §八：当前发布物仍是**自签名**，用户侧会被 SmartScreen 拦截，已有缓解方案。
 
 ---
 
@@ -12,15 +13,16 @@
 - [x] 仓库公开（GitHub public）
 - [x] OSI 认可许可证：MIT（见 `LICENSE`）
 - [x] 无密钥、无私有接口、无遥测
-- [x] 公开 CI 可复现构建（`.github/workflows/build.yml`）
+- [x] 公开 CI 可复现构建（`.github/workflows/build.yml`，2026-12-12 已对齐当前发布形态）
 - [x] 有 README、安全策略、贡献指南
 - [x] 构建产物不提交仓库（`.gitignore`）
 - [x] README 含 **Code signing policy** 章节（SignPath 要求首页必须有）
 - [x] 隐私政策 `PRIVACY.md` 并在 README 链接
 - [x] exe 带一致的产品名/版本元数据（`PengchuanTray.csproj`）
-- [ ] GitHub 仓库创建并推送
-- [ ] **已发布至少一个 GitHub Release**（SignPath 要求项目“已发布”）
-- [ ] SignPath 账号注册并提交申请
+- [x] 第三方组件许可证清单（`THIRD_PARTY.md`，2026-12-12 新增，全部 Apache-2.0 / MIT）
+- [x] GitHub 仓库创建并推送
+- [x] **已发布至少一个 GitHub Release**（v0.1.0 / v0.1.2 / v0.1.3 均带产物）
+- [ ] SignPath 账号注册并提交申请（**需维护者本人操作**，表单带 hCaptcha）
 
 ---
 
@@ -208,3 +210,60 @@ No download statistics or third-party media coverage yet; the full source, build
 - 公开 CI：https://github.com/carlhtzuo666/pengchuan-tray/actions
 
 > 如果 SignPath 需要补充声誉材料，可在回复邮件中附上以上链接，并说明项目会持续在官网/社交平台发布更新。
+
+---
+
+## 八、SmartScreen 现状、根因与用户侧缓解（2026-12-12）
+
+### 8.1 用户看到的报错
+
+> Microsoft Defender SmartScreen prevented an unrecognized app from starting.
+
+### 8.2 根因：两个条件叠加，缺一不弹
+
+| 条件 | 现状 |
+|---|---|
+| **签名不可信** | 证书为**自签名**（`Subject == Issuer`，`CN=Tiechuan Assistant`）。未装该根证书的机器上，Windows 判定签名链不可信 → 未知发布者 |
+| **文件带网络标记** | 从 HTTPS 下载 → 带 `Zone.Identifier`（Mark-of-the-Web）→ 触发 SmartScreen 应用信誉检查 |
+
+**关键认知**：`Get-AuthenticodeSignature` 返回 `Valid` 只代表文件未被篡改，**不代表发布者可信**。
+自签名证书在别人机器上永远是「未知发布者」，换工具/换算法/重签/加时间戳都无效。
+
+**开发机为何复现不出来**：本机把证书装进了 `Root` + `TrustedPublisher`（机器级与用户级共 4 处），
+且文件是本机编译、无 MOTW。该问题只在**新用户的干净机器**上出现。
+
+### 8.3 已实施的用户侧缓解（0.4.5，2026-12-12 已上线）
+
+1. 下载页新增「⚠️ 装之前先做这一步（只做一次，30 秒）」：右键 ZIP → 属性 → 勾「解除锁定」→ 再解压。
+2. 包内 `使用说明.txt` 新增「零、安装前必做」，含三种做法 + PowerShell `Unblock-File` 一行命令。
+3. 包内新增 `首次运行-解除锁定.cmd`（双击即递归 `Unblock-File`，给「已解压才发现被拦」兜底）。
+   - 该文件以 **GBK(936)** 写入：`cmd.exe` 按 OEM 代码页解析脚本，UTF-8 会中文乱码。
+   - `build-release.ps1` 只做字节复制，中文文件名由码点拼接（脚本保持纯 ASCII）。
+
+**原理**：SmartScreen 的触发条件是「文件带 MOTW」。解除标记后不再做信誉检查，双击直接运行，
+且**只需做一次**（解压后的文件不再继承标记）。用 7-Zip / WinRAR 解压同样不传播标记。
+
+> 不建议把自签名根证书分发给普通用户安装：装进根信任意味着「任何用该私钥签的东西都被信任」，
+> 对公网分发是安全降级。仅适合企业内部受控部署（GPO / Intune）。
+
+### 8.4 本次（2026-12-12）对 CI 的收敛
+
+- 三个功能重叠的 workflow（`release-signpath.yml`、`sign-release.yml`、以及误建的 `release-sign.yml`）
+  已删除，**统一为 `build.yml`**：main/PR/tag/手动触发；tag + 配置 SignPath 变量时签名并创建 Release。
+- `build.yml` 的发布参数已对齐当前唯一发布形态（见 §三 与 `scripts/build-release.ps1`）：
+  `--self-contained true` + `PublishSingleFile=true` + **`IncludeNativeLibrariesForSelfExtract=false`**
+  + `EnableCompressionInSingleFile=true` + `DebugType=none`。
+  ⚠ 旧 workflow 用的是 `IncludeNativeLibrariesForSelfExtract=true`（原生库打进单文件、启动解压到 %TEMP%），
+  那正是 EDR 最敏感的行为，**不要改回去**。
+- 新增 `THIRD_PARTY.md`（依赖与许可证清单），供 SignPath 审查「无专有组件」时直接引用。
+
+### 8.5 提交申请前必须注意
+
+1. README 的 `Code signing policy` 章节**已按现状改写**：明确「当前为自签名、正在申请 SignPath」，
+   不再声称已由 SignPath 签名（提交材料与事实不一致会被视为虚假陈述）。
+2. 申请表中的 **Download URL** 应填自有 CDN 的最新包：
+   `https://share.ailinkfree.com/t/download/PengchuanTray-0.4.5-x64.zip`
+3. 通过后**不要**继续用自签名发布正式包；本地自签名（`scripts/sign-tray.ps1`）仅保留用于自测。
+4. 局限（提前说明，避免预期落差）：证书签发给 SignPath Foundation，发布者显示为
+   「SignPath Foundation」；OV 级签名**不能即时消除** SmartScreen 蓝色提示条，仍需靠下载量积累信誉；
+   要「第一次下载零提示」只有 EV 商业证书。

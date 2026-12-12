@@ -119,13 +119,22 @@ dotnet PengchuanTray.dll
 
 ## Code signing policy
 
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+**当前状态（2026-12-12）：发布物使用项目自签名证书（`CN=Tiechuan Assistant`）签名。**
+自签名不被 Windows 视为可信发布者，因此从网上下载后双击会被 SmartScreen 拦截
+（提示「未知发布者 / 已保护你的电脑」）。**解除网络标记即可正常安装运行**：
+右键 ZIP →「属性」→ 勾选「解除锁定」→ 再解压；或双击包内「首次运行-解除锁定.cmd」；
+或 `Get-ChildItem -File | Unblock-File`。
+
+项目已按 [SignPath Foundation](https://signpath.org) 的开源免费签名条件准备就绪
+（申请材料与接入步骤见 [docs/SIGNPATH-APPLICATION.md](docs/SIGNPATH-APPLICATION.md)），
+待审核通过后，正式发布将由 SignPath.io 签名、证书由 SignPath Foundation 提供。
 
 - Committers and reviewers: [@carlhtzuo666](https://github.com/carlhtzuo666)
 - Approvers: [@carlhtzuo666](https://github.com/carlhtzuo666)
 - Privacy policy: [PRIVACY.md](PRIVACY.md)
 
-签名范围为 GitHub Actions 公开构建产生的 `PengchuanTray.exe`；每个 release 需由 Approver 手动批准后才提交签名。
+签名范围为 GitHub Actions 公开构建产生的 `PengchuanTray.exe`（`.github/workflows/build.yml`）；
+通过 SignPath 后，每个 release 需由 Approver 在 SignPath.io 手动批准后才提交签名。
 
 ## 社区与反馈
 

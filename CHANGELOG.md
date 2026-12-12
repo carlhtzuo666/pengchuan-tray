@@ -1,3 +1,36 @@
+## [0.4.5] - 2026-12-12
+
+**解决 SmartScreen 拦截**（用户侧缓解）+ 收敛 CI 流程 + 补齐 SignPath 申请材料。
+
+### 背景
+
+用户双击从网上下载的 exe 时被拦：
+`Microsoft Defender SmartScreen prevented an unrecognized app from starting`。
+根因是两个条件叠加：① 证书是**自签名**（未装该根证书的机器判定为未知发布者）；
+② 文件带 **Mark-of-the-Web**（HTTPS 下载），触发 SmartScreen 信誉检查。
+`Get-AuthenticodeSignature = Valid` 只说明文件未被篡改，不代表发布者可信 —— 自签名永远过不了 SmartScreen。
+
+### 用户侧缓解（本次上线）
+
+- 包内新增 `首次运行-解除锁定.cmd`：双击即对本目录递归 `Unblock-File`（GBK 编码，避免 cmd 中文乱码）。
+- 包内 `使用说明.txt` 新增「零、安装前必做」：右键 ZIP → 属性 → 勾「解除锁定」→ 再解压（一次即永久生效）；
+  另附 7-Zip 解压、PowerShell `Unblock-File` 两种等价做法。
+- 下载页新增同内容提示区块，并说明「解除标记后仍可能显示『未知发布者』字样，但不再阻止运行」。
+
+### CI 收敛
+
+- 删除三个功能重叠的 workflow（`release-signpath.yml`、`sign-release.yml`、误建的 `release-sign.yml`），
+  统一为 `build.yml`：main/PR/tag/手动触发；tag + 配置 SignPath 变量时签名并创建 Release。
+- `build.yml` 发布参数对齐当前唯一发布形态：`IncludeNativeLibrariesForSelfExtract=false`
+  （原生库外置、启动不解压到 %TEMP%）。旧 workflow 用的是 `true`，那正是 EDR 最敏感的行为。
+
+### 申请材料
+
+- 新增 `THIRD_PARTY.md`：依赖与许可证清单（全部 Apache-2.0 / MIT，无专有组件），供 SignPath 审查引用。
+- `docs/SIGNPATH-APPLICATION.md` 新增 §八：SmartScreen 根因、用户侧缓解、CI 收敛说明、提交前注意事项；
+  检查清单按现状修正（CI 与 GitHub Release 已具备）。
+- README `Code signing policy` 章节按事实改写：**不再声称已由 SignPath 签名**，
+  明确当前为自签名并说明用户侧做法（提交材料与事实不一致会被视为虚假陈述）。
 ## [0.4.4] - 2026-12-08
 
 **双击左键发送窗口：4 秒 → 5 秒**（用户实测反馈 4 秒偏紧）。

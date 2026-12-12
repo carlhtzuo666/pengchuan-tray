@@ -113,6 +113,16 @@ else {
 $usageName = [string]::Concat([char]0x4F7F, [char]0x7528, [char]0x8BF4, [char]0x660E, '.txt')
 Copy-Item (Join-Path $root 'scripts\readme-single.txt') (Join-Path $outRoot $usageName) -Force
 
+# One-click "remove network mark" helper. Windows marks downloaded files with
+# Mark-of-the-Web, which is what makes SmartScreen block the exe; unblocking the
+# folder once removes the prompt for good. Display name code points:
+#   U+9996 U+6B21 U+8FD0 U+884C "-" U+89E3 U+9664 U+9501 U+5B9A ".cmd"
+# The .cmd itself is stored GBK-encoded (cmd.exe parses it as the OEM code page),
+# so it is copied byte-for-byte, never re-encoded here.
+$unblockName = [string]::Concat([char]0x9996, [char]0x6B21, [char]0x8FD0, [char]0x884C,
+  [char]0x2D, [char]0x89E3, [char]0x9664, [char]0x9501, [char]0x5B9A, '.cmd')
+Copy-Item (Join-Path $root 'scripts\unblock-first.cmd') (Join-Path $outRoot $unblockName) -Force
+
 Write-Host '== clear Mark-of-the-Web =='
 Get-ChildItem $outRoot -Recurse -File | ForEach-Object {
   try { Unblock-File -LiteralPath $_.FullName -ErrorAction SilentlyContinue } catch { }
