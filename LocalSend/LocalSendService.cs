@@ -20,7 +20,14 @@ namespace PengchuanTray.LocalSend;
 /// </summary>
 internal sealed class LocalSendService : IDisposable
 {
+    /// <summary>端口回落尝试次数（53317 → 53317+N-1）。</summary>
+    private const int PortFallbackCount = 11;
+
+    /// <summary>首选端口（协议默认 53317）。</summary>
     private readonly int _port;
+
+    /// <summary>实际绑定成功的端口；广播与 info 都用它。</summary>
+    private int _actualPort;
     private readonly string _alias;
     private readonly string _saveDirectory;
     private readonly Action<string> _log;
@@ -46,6 +53,7 @@ internal sealed class LocalSendService : IDisposable
         Action<string, string> onFileReceived)
     {
         _port = port;
+        _actualPort = port;
         _alias = alias;
         _saveDirectory = saveDirectory;
         _log = log;
@@ -62,6 +70,9 @@ internal sealed class LocalSendService : IDisposable
     }
 
     public bool IsRunning => _server?.IsRunning == true;
+
+    /// <summary>实际绑定成功的端口（端口回落时可能不是首选端口）。</summary>
+    public int ActualPort => _actualPort;
 
     public string Fingerprint => _certificate?.Fingerprint ?? string.Empty;
 
@@ -88,18 +99,44 @@ internal sealed class LocalSendService : IDisposable
         {
             Directory.CreateDirectory(_saveDirectory);
             _certificate = new LocalSendCertificate(_saveDirectory, _log);
-            _server = new LocalSendServer(_port, _certificate, _saveDirectory, _alias, _log, _onFileReceived);
-            if (!_server.Start())
+
+            // 端口自动回落（2026-12-12 用户要求）：本机若已装 LocalSend 官方客户端，
+            // 两边会抢 53317。协议允许自定义端口（announce 里带 port 字段），
+            // 所以这里从首选端口向后找第一个能绑的，并在广播里如实声明。
+            _server = null;
+            for (var port = _port; port < _port + PortFallbackCount; port++)
             {
+                var candidate = new LocalSendServer(
+                    port, _certificate, _saveDirectory, _alias, _log, _onFileReceived);
+                if (candidate.Start())
+                {
+                    _server = candidate;
+                    _actualPort = port;
+                    break;
+                }
+                candidate.Dispose();
+                if (port == _port)
+                {
+                    _log($"LocalSend 端口 {port} 已被占用，尝试向后回落");
+                }
+            }
+
+            if (_server is null)
+            {
+                _log($"LocalSend 启动失败：端口 {_port}~{_port + PortFallbackCount - 1} 全部被占用");
                 Dispose();
                 return false;
+            }
+            if (_actualPort != _port)
+            {
+                _log($"LocalSend 已改用到端口 {_actualPort}（会写在广播里，对端据此连接）");
             }
 
             _cts = new CancellationTokenSource();
             _udp = CreateMulticastSocket();
             _receiveLoop = Task.Run(() => ReceiveLoopAsync(_udp, _cts.Token));
             Announce(announce: true); // 启动即广播一次，让对方立刻看到我们
-            _log($"LocalSend 已就绪：别名「{_alias}」 指纹 {Fingerprint[..12]}… ");
+            _log($"LocalSend 已就绪：别名「{_alias}」 端口 {_actualPort} 指纹 {Fingerprint[..12]}… ");
             return true;
         }
         catch (Exception ex)
@@ -142,7 +179,7 @@ internal sealed class LocalSendService : IDisposable
     {
         var udp = new UdpClient();
         udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-        udp.Client.Bind(new IPEndPoint(IPAddress.Any, _port));
+        udp.Client.Bind(new IPEndPoint(IPAddress.Any, _actualPort));
         // 同一台机器上跑两个实现调试时需要回环
         udp.MulticastLoopback = true;
 
@@ -172,7 +209,7 @@ internal sealed class LocalSendService : IDisposable
                 }
             }
         }
-        _log($"LocalSend 多播已加入 {joined} 个网卡（{LocalSendProtocol.MulticastAddress}:{_port}）");
+        _log($"LocalSend 多播已加入 {joined} 个网卡（{LocalSendProtocol.MulticastAddress}:{_actualPort}）");
         return udp;
     }
 
@@ -185,7 +222,7 @@ internal sealed class LocalSendService : IDisposable
         }
         try
         {
-            var info = LocalSendProtocol.BuildInfo(_alias, Fingerprint, _port);
+            var info = LocalSendProtocol.BuildInfo(_alias, Fingerprint, _actualPort);
             info.Announce = announce;
             var bytes = Encoding.UTF8.GetBytes(LocalSendProtocol.ToJson(info));
             udp.Send(bytes, bytes.Length, new IPEndPoint(IPAddress.Parse(LocalSendProtocol.MulticastAddress), _port));
@@ -255,7 +292,7 @@ internal sealed class LocalSendService : IDisposable
     {
         try
         {
-            var info = LocalSendProtocol.BuildInfo(_alias, Fingerprint, _port);
+            var info = LocalSendProtocol.BuildInfo(_alias, Fingerprint, _actualPort);
             var content = new StringContent(LocalSendProtocol.ToJson(info), Encoding.UTF8, "application/json");
             using var response = await _registerClient
                 .PostAsync($"https://{address}:{port}/api/localsend/v2/register", content, ct)

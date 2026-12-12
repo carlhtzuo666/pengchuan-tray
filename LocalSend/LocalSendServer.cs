@@ -91,7 +91,9 @@ internal sealed class LocalSendServer : IDisposable
         }
         catch (Exception ex)
         {
-            _log($"LocalSend 启动失败：{ex.GetType().Name}: {ex.Message}");
+            // 端口冲突是常见且可恢复的（上层会自动回落到下一个端口），
+            // 因此这里只报"端口不可用"，不要用"启动失败"误导用户。
+            _log($"LocalSend 端口 {_port} 不可用：{ex.GetType().Name}: {ex.Message}");
             Dispose();
             return false;
         }
