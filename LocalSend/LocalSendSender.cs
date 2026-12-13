@@ -89,22 +89,25 @@ internal sealed class LocalSendSender : IDisposable
     /// <summary>向一台设备发送文件；严格按协议先 prepare-upload 再逐个 upload。</summary>
     public async Task<LocalSendSendResult> SendAsync(
         LocalSendPeer peer, IReadOnlyList<string> paths, IProgress<string>? progress = null,
-        CancellationToken ct = default)
+        string? pin = null, CancellationToken ct = default)
     {
         if (paths.Count == 0)
         {
             return new LocalSendSendResult(false, 0, 0, "没有要发送的文件");
         }
 
+        // 目录递归展开（2026-12-13 用户要求）：相对路径随 fileName 一起传，
+        // 对端按子目录还原；与 LocalSend 官方 CLI 的行为一致。
         var entries = new List<(string Path, string FileName, long Size, string Sha256)>();
-        foreach (var path in paths)
+        foreach (var (fullPath, relativeName) in ExpandPaths(paths))
         {
-            var info = new FileInfo(path);
-            if (!info.Exists)
-            {
-                return new LocalSendSendResult(false, 0, 0, $"文件不存在：{path}");
-            }
-            entries.Add((path, info.Name, info.Length, await ComputeSha256Async(path, ct).ConfigureAwait(false)));
+            var info = new FileInfo(fullPath);
+            entries.Add((fullPath, relativeName, info.Length,
+                await ComputeSha256Async(fullPath, ct).ConfigureAwait(false)));
+        }
+        if (entries.Count == 0)
+        {
+            return new LocalSendSendResult(false, 0, 0, "没有可发送的文件");
         }
 
         var baseUrl = $"https://{peer.Address}:{peer.Port}";
@@ -133,8 +136,11 @@ internal sealed class LocalSendSender : IDisposable
         try
         {
             using var content = new StringContent(prepareBody, Encoding.UTF8, "application/json");
-            using var response = await _http.PostAsync($"{baseUrl}/api/localsend/v2/prepare-upload", content, ct)
-                .ConfigureAwait(false);
+            // 对方若开了 PIN 保护，必须带 ?pin=；空则不带（对端未启用 PIN 时接受）
+            var prepareUrl = string.IsNullOrEmpty(pin)
+                ? $"{baseUrl}/api/localsend/v2/prepare-upload"
+                : $"{baseUrl}/api/localsend/v2/prepare-upload?pin={Uri.EscapeDataString(pin)}";
+            using var response = await _http.PostAsync(prepareUrl, content, ct).ConfigureAwait(false);
             status = (int)response.StatusCode;
             body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         }
@@ -143,6 +149,10 @@ internal sealed class LocalSendSender : IDisposable
             return new LocalSendSendResult(false, 0, 0, $"连接失败：{ex.GetType().Name}（确认同一 Wi-Fi）");
         }
 
+        if (status == 401)
+        {
+            return new LocalSendSendResult(false, 0, 0, "对方开启了 PIN 保护，请填写对方 PIN 后重试");
+        }
         if (status != 200)
         {
             return new LocalSendSendResult(false, 0, 0, $"对方拒绝接收：HTTP {status}");
@@ -207,6 +217,41 @@ internal sealed class LocalSendSender : IDisposable
         return new LocalSendSendResult(
             ok, sent, failed,
             ok ? $"已发送 {sent} 个文件" : $"成功 {sent} 个，失败 {failed} 个（{lastError}）");
+    }
+
+    /// <summary>
+    /// 把「文件或目录」列表展开成「(绝对路径, 相对文件名)」。
+    /// 目录会递归展开，相对路径用 / 分隔（发送方选中的目录名作为根保留）。
+    /// </summary>
+    private List<(string FullPath, string RelativeName)> ExpandPaths(IReadOnlyList<string> paths)
+    {
+        var result = new List<(string, string)>();
+        foreach (var path in paths)
+        {
+            if (Directory.Exists(path))
+            {
+                var rootName = new DirectoryInfo(path).Name;
+                var baseDir = Path.GetDirectoryName(Path.GetFullPath(path)) ?? path;
+                foreach (var file in Directory.EnumerateFiles(path, "*", SearchOption.AllDirectories))
+                {
+                    var relative = Path.GetRelativePath(baseDir, file).Replace('\\', '/');
+                    result.Add((file, relative));
+                }
+                if (result.Count == 0)
+                {
+                    _log?.Invoke($"目录为空，跳过：{rootName}");
+                }
+            }
+            else if (File.Exists(path))
+            {
+                result.Add((path, Path.GetFileName(path)));
+            }
+            else
+            {
+                _log?.Invoke($"路径不存在，跳过：{path}");
+            }
+        }
+        return result;
     }
 
     private async Task<LocalSendPeer?> ProbeAsync(string ip, CancellationToken ct)

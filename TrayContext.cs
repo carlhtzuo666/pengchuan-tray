@@ -290,6 +290,10 @@ public sealed class TrayContext : ApplicationContext
     private readonly ToolStripMenuItem _localSendFolderItem;
     /// <summary>LocalSend 服务（发现 + HTTPS 接收端）；未开启时为 null</summary>
     private LocalSend.LocalSendService? _localSend;
+    /// <summary>「PIN 保护」开关菜单项（文字里带当前 PIN，用户随时能看到）</summary>
+    private readonly ToolStripMenuItem _localSendPinItem;
+    /// <summary>「重新生成 PIN」菜单项（怀疑泄露时用）</summary>
+    private readonly ToolStripMenuItem _localSendRegenPinItem;
 
     /// <summary>「下载模型」菜单项（首次使用的一键入口）</summary>
     private readonly ToolStripMenuItem _voiceDownloadItem;
@@ -384,6 +388,8 @@ public sealed class TrayContext : ApplicationContext
         // LocalSend 互传：开启后任何装了 LocalSend 的手机/电脑都能把文件直接发到本机
         _localSendItem = new ToolStripMenuItem("LocalSend 互传（附近设备可发给我）", null, (_, _) => ToggleLocalSend());
         _localSendFolderItem = new ToolStripMenuItem("打开 LocalSend 接收目录", null, (_, _) => OpenLocalSendFolder());
+        _localSendPinItem = new ToolStripMenuItem("LocalSend：PIN 保护", null, (_, _) => ToggleLocalSendPin());
+        _localSendRegenPinItem = new ToolStripMenuItem("LocalSend：重新生成 PIN", null, (_, _) => RegenerateLocalSendPin());
 
         var menu = new ContextMenuStrip();
         menu.Items.Add(_statusItem);
@@ -423,6 +429,8 @@ public sealed class TrayContext : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(_localSendItem);
         menu.Items.Add(_localSendFolderItem);
+        menu.Items.Add(_localSendPinItem);
+        menu.Items.Add(_localSendRegenPinItem);
         menu.Items.Add(_voiceDiagItem);
         // 打开菜单时刷新勾选状态（进程可能被外部关掉）
         menu.Opening += (_, _) => RefreshVoiceMenuState();
@@ -2481,18 +2489,72 @@ public sealed class TrayContext : ApplicationContext
         _localSendItem.Checked = StartLocalSend();
     }
 
+    /// <summary>生成 4 位数字 PIN（避开 0000 这类无意义组合无所谓，位数决定强度足够局域网用）</summary>
+    private static string GenerateLocalSendPin()
+        => Random.Shared.Next(1000, 10000).ToString();
+
+    /// <summary>切换 LocalSend 的 PIN 保护，并在菜单里显示当前 PIN。</summary>
+    private void ToggleLocalSendPin()
+    {
+        _settings.LocalSendRequirePin = !_settings.LocalSendRequirePin;
+        _settings.Save();
+        RefreshLocalSendPinMenuText();
+        if (_localSend is not null)
+        {
+            // PIN 变了要重建接收端，否则新 PIN 不生效
+            StopLocalSend();
+            _localSendItem.Checked = StartLocalSend();
+        }
+        Notify(_settings.LocalSendRequirePin ? "PIN 保护已开启" : "PIN 保护已关闭",
+            _settings.LocalSendRequirePin
+                ? $"当前 PIN：{_settings.LocalSendPin}"
+                : "同网段任何人都可以给你发文件");
+    }
+
+    /// <summary>重新生成 PIN（怀疑泄露时用）。</summary>
+    private void RegenerateLocalSendPin()
+    {
+        _settings.LocalSendPin = GenerateLocalSendPin();
+        _settings.Save();
+        RefreshLocalSendPinMenuText();
+        if (_localSend is not null)
+        {
+            StopLocalSend();
+            _localSendItem.Checked = StartLocalSend();
+        }
+        Notify("已重新生成 PIN", $"新 PIN：{_settings.LocalSendPin}");
+    }
+
+    /// <summary>把当前 PIN 状态写进菜单文字，用户随时能看到。</summary>
+    private void RefreshLocalSendPinMenuText()
+    {
+        _localSendPinItem.Text = _settings.LocalSendRequirePin
+            ? $"LocalSend：PIN 保护（开）· {_settings.LocalSendPin}"
+            : "LocalSend：PIN 保护（关）";
+        _localSendPinItem.Checked = _settings.LocalSendRequirePin;
+    }
+
     /// <summary>启动 LocalSend 接收端；返回是否成功。</summary>
     private bool StartLocalSend()
     {
         try
         {
             StopLocalSend();
+            // PIN：默认开启。首次启用时生成 4 位数字并落盘，之后固定不变（便于对端记住）
+            if (string.IsNullOrEmpty(_settings.LocalSendPin))
+            {
+                _settings.LocalSendPin = GenerateLocalSendPin();
+                _settings.Save();
+            }
+            var pin = _settings.LocalSendRequirePin ? _settings.LocalSendPin : null;
+
             var service = new LocalSend.LocalSendService(
                 LocalSend.LocalSendProtocol.DefaultPort,
                 _settings.ResolvedLocalSendAlias,
                 _settings.ResolvedLocalSendSaveDir,
                 Log,
-                (path, alias) => UiNotify("收到文件", $"{alias} 发来 {Path.GetFileName(path)}"));
+                (path, alias) => UiNotify("收到文件", $"{alias} 发来 {Path.GetFileName(path)}"),
+                pin);
 
             if (!service.Start())
             {
@@ -2501,10 +2563,14 @@ public sealed class TrayContext : ApplicationContext
             }
 
             _localSend = service;
+            RefreshLocalSendPinMenuText();
             Log($"LocalSend 已开启：别名={_settings.ResolvedLocalSendAlias} "
-                + $"保存={_settings.ResolvedLocalSendSaveDir} 指纹={service.Fingerprint[..12]}…");
+                + $"保存={_settings.ResolvedLocalSendSaveDir} 指纹={service.Fingerprint[..12]}… "
+                + $"PIN={(_settings.LocalSendRequirePin ? _settings.LocalSendPin : "未启用")}");
             Notify("LocalSend 互传已开启",
-                "装了 LocalSend 的手机/电脑现在能在「附近设备」里看到本机并直接发文件");
+                _settings.LocalSendRequirePin
+                    ? $"对方发送时需要输入 PIN：{_settings.LocalSendPin}"
+                    : "PIN 保护已关闭：同网段任何人可发文件给你");
             return true;
         }
         catch (Exception ex)

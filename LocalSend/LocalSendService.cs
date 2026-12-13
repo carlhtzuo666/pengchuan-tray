@@ -33,6 +33,9 @@ internal sealed class LocalSendService : IDisposable
     private readonly Action<string> _log;
     private readonly Action<string, string> _onFileReceived;
 
+    /// <summary>要求发送方提供的 PIN（空表示不校验）</summary>
+    private readonly string? _pin;
+
     private LocalSendCertificate? _certificate;
     private LocalSendServer? _server;
     private UdpClient? _udp;
@@ -50,8 +53,10 @@ internal sealed class LocalSendService : IDisposable
         string alias,
         string saveDirectory,
         Action<string> log,
-        Action<string, string> onFileReceived)
+        Action<string, string> onFileReceived,
+        string? pin = null)
     {
+        _pin = pin;
         _port = port;
         _actualPort = port;
         _alias = alias;
@@ -108,6 +113,7 @@ internal sealed class LocalSendService : IDisposable
             {
                 var candidate = new LocalSendServer(
                     port, _certificate, _saveDirectory, _alias, _log, _onFileReceived);
+                candidate.RequiredPin = _pin;
                 if (candidate.Start())
                 {
                     _server = candidate;
@@ -136,7 +142,8 @@ internal sealed class LocalSendService : IDisposable
             _udp = CreateMulticastSocket();
             _receiveLoop = Task.Run(() => ReceiveLoopAsync(_udp, _cts.Token));
             Announce(announce: true); // 启动即广播一次，让对方立刻看到我们
-            _log($"LocalSend 已就绪：别名「{_alias}」 端口 {_actualPort} 指纹 {Fingerprint[..12]}… ");
+            _log($"LocalSend 已就绪：别名「{_alias}」 端口 {_actualPort} 指纹 {Fingerprint[..12]}… "
+                + (string.IsNullOrEmpty(_pin) ? "PIN=未启用" : "PIN=已启用"));
             return true;
         }
         catch (Exception ex)

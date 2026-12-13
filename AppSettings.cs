@@ -131,6 +131,22 @@ public sealed class AppSettings
     /// <summary>在附近设备里显示的名称（空则用计算机名）。</summary>
     public string LocalSendAlias { get; set; } = string.Empty;
 
+    /// <summary>
+    /// 是否要求 PIN（默认开启，2026-12-13 用户要求）。
+    /// 为什么默认开：LocalSend 端口对同网段完全开放，不校验 PIN 的话
+    /// 任何人知道 IP 就能往本机 Downloads\LocalSend 塞文件。
+    /// </summary>
+    public bool LocalSendRequirePin { get; set; } = true;
+
+    /// <summary>
+    /// 收藏的设备（每项格式 "别名|IP|端口"）。
+    /// 用途：AP 隔离或组播被禁时看不到设备，可直接发给收藏的地址。
+    /// </summary>
+    public List<string> LocalSendFavorites { get; set; } = new();
+
+    /// <summary>4 位数字 PIN（空则启动时自动生成 4 位随机数并保存）。</summary>
+    public string LocalSendPin { get; set; } = string.Empty;
+
     /// <summary>LocalSend 收到的文件保存目录（空则用 下载\贴传\LocalSend）。</summary>
     public string LocalSendSaveDir { get; set; } = string.Empty;
 

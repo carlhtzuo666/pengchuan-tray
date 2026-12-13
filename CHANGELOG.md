@@ -1,3 +1,38 @@
+## [0.7.0] - 2026-12-13
+
+按用户指定顺序补齐 LocalSend 三处短板：**PIN 保护 → 目录发送 → 收藏/手动 IP**。
+
+### PIN 保护（默认开启）
+
+- `AppSettings`：`LocalSendRequirePin`（默认 **true**）、`LocalSendPin`（首次启用时自动生成 4 位数字并落盘）
+- 接收端 `LocalSendServer.RequiredPin`：`prepare-upload` 阶段校验 `?pin=`，
+  **不带或填错一律 401**，不建会话（协议约定）
+- 托盘菜单新增「LocalSend：PIN 保护（开）· 5901」开关 +「重新生成 PIN」
+- 发送端（PC 窗口 / 手机页面）各加「对方 PIN」输入框，401 时提示「对方开启了 PIN 保护」
+
+> 为什么默认开：端口 53317 对同网段完全开放，不校验就能被任意人塞文件到 `Downloads\LocalSend`。
+
+### 目录发送
+
+- 发送端 `ExpandPaths()`：目录递归展开，相对路径随 `fileName` 传递（与官方 CLI 行为一致）
+- 接收端 `SanitizeRelativePath()`：允许子目录，逐段净化并**丢弃 `..`**，防目录穿越
+- 右键菜单新增**文件夹**动词（`Directory\shell`，文件用 `*`），卸载时一并清理
+
+### 收藏 / 手动 IP
+
+- `AppSettings.LocalSendFavorites`：每项 `别名|IP|端口`
+- 发送窗口新增「收藏」「手动 IP」两个按钮；扫描不到设备时可手填 `IP[:端口]` 直连
+- 收藏设备在列表里即使当前扫不到也会出现（`DeviceType=收藏`）
+
+### 验证
+
+- PIN：harness 7 项断言全过（不填→401 且不落盘、填错→拒绝、填对→成功且内容一致）；
+  装机后真实 `POST /prepare-upload` 不带 PIN → **HTTP 401**
+- 目录：harness 8 项断言全过（`folder/a.txt`、`folder/sub/b.txt` 结构还原、内容一致、
+  `../../escaped.txt` 被拦在保存目录内）
+- 装机：0.7.0 签名 Valid；PIN 自动生成 `5901` 并写入设置；日志 `PIN=已启用`；
+  `Directory\shell\PengchuanLocalSend` 命令正确
+- 未验证：收藏/手动 IP 的窗口交互（仅编译通过），待人工点一次
 ## [0.6.0] - 2026-12-13
 
 **LocalSend 双向打通**：电脑也能主动把文件发给装了 LocalSend 的手机 / 平板 / 电脑。

@@ -20,20 +20,29 @@ internal sealed class LocalSendSendForm : Form
     private readonly Button _send = new();
     private readonly Label _status = new();
     private readonly ProgressBar _bar = new();
+    private readonly TextBox _pin = new();
+    private readonly Label _pinLabel = new();
 
     private List<LocalSendPeer> _peers = new();
     private LocalSendSender? _sender;
     private bool _busy;
 
-    public LocalSendSendForm(string[] paths)
+    private readonly List<string> _favorites;
+    private readonly Action<List<string>> _saveFavorites;
+    private readonly Button _favorite = new();
+    private readonly Button _manual = new();
+
+    public LocalSendSendForm(string[] paths, List<string> favorites, Action<List<string>> saveFavorites)
     {
         _paths = paths;
+        _favorites = favorites;
+        _saveFavorites = saveFavorites;
         Text = "用贴传发到附近设备（LocalSend）";
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
-        ClientSize = new Size(560, 400);
+        ClientSize = new Size(560, 372);
         Font = new Font("Microsoft YaHei UI", 9F);
 
         var fileText = paths.Length == 1
@@ -55,31 +64,50 @@ internal sealed class LocalSendSendForm : Form
             Size = new Size(528, 20),
         };
 
+        _pinLabel.Text = "对方 PIN（对方开了 PIN 保护时填）";
+        _pinLabel.ForeColor = Color.FromArgb(110, 110, 110);
+        _pinLabel.Location = new Point(16, 282);
+        _pinLabel.Size = new Size(220, 20);
+
+        _pin.Location = new Point(240, 279);
+        _pin.Size = new Size(120, 26);
+        _pin.MaxLength = 8;
+
         _list.Location = new Point(16, 64);
         _list.Size = new Size(528, 210);
         _list.IntegralHeight = false;
         _list.DoubleClick += async (_, _) => await SendAsync().ConfigureAwait(false);
 
         _refresh.Text = "刷新";
-        _refresh.Location = new Point(16, 284);
+        _refresh.Location = new Point(16, 312);
         _refresh.Size = new Size(88, 30);
         _refresh.Click += async (_, _) => await ScanAsync().ConfigureAwait(false);
 
+        _favorite.Text = "收藏";
+        _favorite.Location = new Point(112, 312);
+        _favorite.Size = new Size(70, 30);
+        _favorite.Click += (_, _) => AddFavorite().GetAwaiter().GetResult();
+
+        _manual.Text = "手动 IP";
+        _manual.Location = new Point(190, 312);
+        _manual.Size = new Size(80, 30);
+        _manual.Click += (_, _) => AddManualAsync().GetAwaiter().GetResult();
+
         _send.Text = "发送";
-        _send.Location = new Point(456, 284);
+        _send.Location = new Point(456, 312);
         _send.Size = new Size(88, 30);
         _send.Click += async (_, _) => await SendAsync().ConfigureAwait(false);
 
         _status.Text = "正在扫描…";
-        _status.Location = new Point(112, 290);
+        _status.Location = new Point(112, 318);
         _status.Size = new Size(336, 20);
 
-        _bar.Location = new Point(16, 322);
+        _bar.Location = new Point(16, 350);
         _bar.Size = new Size(528, 8);
         _bar.Style = ProgressBarStyle.Marquee;
         _bar.MarqueeAnimationSpeed = 0;
 
-        Controls.AddRange(new Control[] { header, tip, _list, _refresh, _send, _status, _bar });
+        Controls.AddRange(new Control[] { header, tip, _list, _pinLabel, _pin, _refresh, _favorite, _manual, _send, _status, _bar });
         // 回车＝发送（常用操作，且便于自动化验证）
         AcceptButton = _send;
         Shown += async (_, _) => await ScanAsync().ConfigureAwait(false);
@@ -97,6 +125,7 @@ internal sealed class LocalSendSendForm : Form
         {
             _sender ??= new LocalSendSender(_ => { });
             _peers = await _sender.DiscoverAsync().ConfigureAwait(true);
+            MergeFavorites();
             _list.Items.Clear();
             foreach (var peer in _peers)
             {
@@ -122,6 +151,104 @@ internal sealed class LocalSendSendForm : Form
         }
     }
 
+    /// <summary>把设置里的收藏设备补进列表（即使当前扫描不到）。</summary>
+    private void MergeFavorites()
+    {
+        foreach (var entry in _favorites)
+        {
+            var parts = entry.Split('|');
+            if (parts.Length < 2)
+            {
+                continue;
+            }
+            var alias = parts[0];
+            var ip = parts[1];
+            var port = parts.Length > 2 && int.TryParse(parts[2], out var p) ? p : LocalSendProtocol.DefaultPort;
+            if (_peers.Any(x => x.Address == ip && x.Port == port))
+            {
+                continue;
+            }
+            _peers.Add(new LocalSendPeer
+            {
+                Address = ip,
+                Port = port,
+                Alias = alias,
+                DeviceType = "收藏",
+                Fingerprint = $"fav-{ip}-{port}",
+            });
+        }
+    }
+
+    /// <summary>把当前选中设备加入收藏。</summary>
+    private async Task AddFavorite()
+    {
+        var index = _list.SelectedIndex;
+        if (index < 0 || index >= _peers.Count)
+        {
+            SetBusy("先选一台设备再收藏");
+            return;
+        }
+        var peer = _peers[index];
+        var entry = $"{peer.Alias}|{peer.Address}|{peer.Port}";
+        if (!_favorites.Contains(entry))
+        {
+            _favorites.Add(entry);
+            _saveFavorites(_favorites);
+            SetBusy($"已收藏：{peer.Alias}（{peer.Address}:{peer.Port}）");
+        }
+        else
+        {
+            SetBusy("该设备已在收藏里");
+        }
+        await Task.CompletedTask;
+    }
+
+    /// <summary>手动输入 IP（扫描不到设备时的兜底）。</summary>
+    private async Task AddManualAsync()
+    {
+        using var dialog = new Form
+        {
+            Text = "手动添加设备 IP",
+            ClientSize = new Size(360, 130),
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            StartPosition = FormStartPosition.CenterParent,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            Font = Font,
+        };
+        var label = new Label { Text = "设备 IP（可选 :端口，默认 53317）", Location = new Point(16, 14), Size = new Size(320, 20) };
+        var box = new TextBox { Location = new Point(16, 40), Size = new Size(320, 26) };
+        var ok = new Button { Text = "确定", DialogResult = DialogResult.OK, Location = new Point(160, 80), Size = new Size(88, 30) };
+        var cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel, Location = new Point(256, 80), Size = new Size(80, 30) };
+        dialog.Controls.AddRange(new Control[] { label, box, ok, cancel });
+        dialog.AcceptButton = ok;
+        dialog.CancelButton = cancel;
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return;
+        }
+        var text = box.Text.Trim();
+        if (text.Length == 0)
+        {
+            return;
+        }
+        var parts = text.Split(':');
+        var ip = parts[0].Trim();
+        var port = parts.Length > 1 && int.TryParse(parts[1], out var p) ? p : LocalSendProtocol.DefaultPort;
+        _peers.Add(new LocalSendPeer
+        {
+            Address = ip,
+            Port = port,
+            Alias = ip,
+            DeviceType = "手动",
+            Fingerprint = $"manual-{ip}-{port}",
+        });
+        _list.Items.Add($"{ip}  ·  手动  ·  {ip}:{port}");
+        _list.SelectedIndex = _list.Items.Count - 1;
+        SetBusy($"已添加 {ip}:{port}，可点「发送」");
+        await Task.CompletedTask;
+    }
+
     private async Task SendAsync()
     {
         if (_busy)
@@ -141,7 +268,8 @@ internal sealed class LocalSendSendForm : Form
         {
             _sender ??= new LocalSendSender(_ => { });
             var progress = new Progress<string>(text => _status.Text = text);
-            var result = await _sender.SendAsync(_peers[index], _paths, progress).ConfigureAwait(true);
+            var result = await _sender.SendAsync(_peers[index], _paths, progress, _pin.Text.Trim())
+                .ConfigureAwait(true);
             _bar.Style = ProgressBarStyle.Continuous;
             _bar.Value = 100;
             if (result.Ok)
@@ -201,10 +329,16 @@ internal static class LocalSendSendCommand
 
         // WinForms 需要在 STA 线程上跑；Explorer 拉起时不保证 STA
         var result = 1;
+        // 收藏列表从设置读取；保存时写回同一个设置对象（Load/Save 都在 AppSettings 内）
+        var settings = AppSettings.Load();
         var thread = new Thread(() =>
         {
             Application.EnableVisualStyles();
-            using var form = new LocalSendSendForm(files);
+            using var form = new LocalSendSendForm(files, settings.LocalSendFavorites, list =>
+            {
+                settings.LocalSendFavorites = list;
+                settings.Save();
+            });
             Application.Run(form);
             result = 0;
         });

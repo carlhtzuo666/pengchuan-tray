@@ -43,6 +43,10 @@ internal static class ShellIntegration
     private static string LocalSendVerbKeyPath =>
         $@"Software\Classes\*\shell\{LocalSendVerbKeyName}";
 
+    /// <summary>文件夹右键项（Directory\shell），用于「把整个文件夹发出去」</summary>
+    private static string LocalSendDirVerbKeyPath =>
+        $@"Software\Classes\Directory\shell\{LocalSendVerbKeyName}";
+
     /// <summary>注册表根路径（HKCU，无需管理员）。</summary>
     private static string VerbKeyPath =>
         $@"Software\Classes\*\shell\{VerbKeyName}";
@@ -480,9 +484,18 @@ internal static class ShellIntegration
     /// </summary>
     private static void InstallLocalSendVerb(string commandPrefix)
     {
+        // 文件与文件夹各注册一次：`*` 只匹配文件，文件夹必须走 Directory\shell
+        foreach (var keyPath in new[] { LocalSendVerbKeyPath, LocalSendDirVerbKeyPath })
+        {
+            InstallLocalSendVerbAt(keyPath, commandPrefix);
+        }
+    }
+
+    private static void InstallLocalSendVerbAt(string keyPath, string commandPrefix)
+    {
         try
         {
-            using var verb = Registry.CurrentUser.CreateSubKey(LocalSendVerbKeyPath, writable: true);
+            using var verb = Registry.CurrentUser.CreateSubKey(keyPath, writable: true);
             if (verb is null)
             {
                 return;
@@ -523,6 +536,12 @@ internal static class ShellIntegration
                 if (shellParent is not null && shellParent.OpenSubKey(LocalSendVerbKeyName) is not null)
                 {
                     shellParent.DeleteSubKeyTree(LocalSendVerbKeyName, throwOnMissingSubKey: false);
+                }
+                using var dirShell = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Classes\Directory\shell", writable: true);
+                if (dirShell is not null && dirShell.OpenSubKey(LocalSendVerbKeyName) is not null)
+                {
+                    dirShell.DeleteSubKeyTree(LocalSendVerbKeyName, throwOnMissingSubKey: false);
                 }
             }
             catch

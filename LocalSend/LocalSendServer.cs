@@ -69,6 +69,9 @@ internal sealed class LocalSendServer : IDisposable
 
     public string SaveDirectory => _saveDirectory;
 
+    /// <summary>要求发送方提供的 PIN；为空表示不校验（2026-12-13）</summary>
+    public string? RequiredPin { get; set; }
+
     /// <summary>对外暴露的设备信息（announce / register / info 共用）。</summary>
     public DeviceInfo Info() => LocalSendProtocol.BuildInfo(_alias, _certificate.Fingerprint, _port);
 
@@ -309,6 +312,17 @@ internal sealed class LocalSendServer : IDisposable
 
             case "/api/localsend/v2/prepare-upload":
             {
+                // PIN 校验放在 prepare 阶段（协议约定）：错误就直接 401，不建会话
+                if (!string.IsNullOrEmpty(RequiredPin))
+                {
+                    var supplied = request.Query.TryGetValue("pin", out var pin) ? pin : string.Empty;
+                    if (!string.Equals(supplied, RequiredPin, StringComparison.Ordinal))
+                    {
+                        _log($"LocalSend 拒绝发送请求：PIN 不正确（来自 {request.Query.GetValueOrDefault("pin", "未提供")}）");
+                        await WriteEmptyAsync(stream, 401, ct).ConfigureAwait(false);
+                        return;
+                    }
+                }
                 var body = await ReadBodyAsync(stream, contentLength, MaxJsonBodyBytes, ct).ConfigureAwait(false);
                 await HandlePrepareUploadAsync(stream, body, ct).ConfigureAwait(false);
                 return;
@@ -362,7 +376,7 @@ internal sealed class LocalSendServer : IDisposable
             files[fileId] = new PendingFile
             {
                 FileId = fileId,
-                FileName = SanitizeFileName(meta.FileName),
+                FileName = SanitizeRelativePath(meta.FileName),
                 Size = meta.Size,
                 Sha256 = string.IsNullOrWhiteSpace(meta.Sha256) ? null : meta.Sha256!.ToLowerInvariant(),
                 Token = token,
@@ -490,7 +504,14 @@ internal sealed class LocalSendServer : IDisposable
 
     private string BuildUniquePath(string fileName)
     {
-        var path = Path.Combine(_saveDirectory, fileName);
+        // fileName 可能含子目录（发送文件夹时）；先建目录，再处理重名
+        var full = Path.Combine(_saveDirectory, fileName.Replace('/', Path.DirectorySeparatorChar));
+        var dir = Path.GetDirectoryName(full);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+        var path = full;
         if (!File.Exists(path))
         {
             return path;
@@ -508,17 +529,33 @@ internal sealed class LocalSendServer : IDisposable
         return Path.Combine(_saveDirectory, $"{Guid.NewGuid():N}{ext}");
     }
 
-    /// <summary>文件名净化：去掉路径分隔符与非法字符，防止目录穿越。</summary>
-    private static string SanitizeFileName(string? name)
+    /// <summary>
+    /// 相对路径净化：允许子目录（发送文件夹时对端会带 "dir/sub/file.txt"），
+    /// 但逐段清洗并拒绝 ".."，防止目录穿越（2026-12-13）。
+    /// </summary>
+    private static string SanitizeRelativePath(string? name)
     {
-        var safe = string.IsNullOrWhiteSpace(name) ? "unnamed" : name!;
-        safe = safe.Replace('\\', '_').Replace('/', '_');
-        foreach (var c in Path.GetInvalidFileNameChars())
+        if (string.IsNullOrWhiteSpace(name))
         {
-            safe = safe.Replace(c, '_');
+            return "unnamed";
         }
-        safe = safe.Trim();
-        return string.IsNullOrEmpty(safe) ? "unnamed" : safe;
+        var segments = name!.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var safeSegments = new List<string>();
+        foreach (var segment in segments)
+        {
+            var trimmed = segment.Trim();
+            if (trimmed.Length == 0 || trimmed == "." || trimmed == "..")
+            {
+                continue; // 丢弃穿越段
+            }
+            var safe = trimmed;
+            foreach (var invalid in Path.GetInvalidFileNameChars())
+            {
+                safe = safe.Replace(invalid, '_');
+            }
+            safeSegments.Add(safe);
+        }
+        return safeSegments.Count == 0 ? "unnamed" : string.Join('/', safeSegments);
     }
 
     private void PruneExpiredSessions()
@@ -591,6 +628,7 @@ internal sealed class LocalSendServer : IDisposable
         200 => "OK",
         204 => "No Content",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         422 => "Unprocessable Entity",
