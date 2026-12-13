@@ -44,6 +44,7 @@ internal sealed class LocalSendService : IDisposable
     private volatile bool _disposed;
 
     private readonly HttpClient _registerClient;
+    private readonly HttpClientHandler _registerHandler;
 
     /// <summary>发现到的对端（fingerprint → 设备信息）。仅用于日志/后续发送功能。</summary>
     private readonly Dictionary<string, DeviceInfo> _peers = new(StringComparer.OrdinalIgnoreCase);
@@ -65,13 +66,18 @@ internal sealed class LocalSendService : IDisposable
         _onFileReceived = onFileReceived;
 
         // 对端用自签名证书，这里必须接受任意证书（协议本身靠 fingerprint 识别设备）
-        _registerClient = new HttpClient(new HttpClientHandler
+        var registerHandler = new HttpClientHandler
         {
             ServerCertificateCustomValidationCallback = (_, _, _, _) => true,
-        })
+        };
+        // 官方 LocalSend 1.19+ 强制 mTLS：向对端 register 时也要带本机身份证书，
+        // 否则对端按「无证书」直接断连（表现为 HttpRequestException，日志里是"自报异常"）。
+        // 注意此处证书尚未生成（在 Start 里创建），因此延迟到 Start 里补挂。
+        _registerClient = new HttpClient(registerHandler)
         {
             Timeout = TimeSpan.FromSeconds(5),
         };
+        _registerHandler = registerHandler;
     }
 
     public bool IsRunning => _server?.IsRunning == true;
@@ -104,6 +110,7 @@ internal sealed class LocalSendService : IDisposable
         {
             Directory.CreateDirectory(_saveDirectory);
             _certificate = new LocalSendCertificate(_saveDirectory, _log);
+            _registerHandler.ClientCertificates.Add(_certificate.Certificate);
 
             // 端口自动回落（2026-12-12 用户要求）：本机若已装 LocalSend 官方客户端，
             // 两边会抢 53317。协议允许自定义端口（announce 里带 port 字段），

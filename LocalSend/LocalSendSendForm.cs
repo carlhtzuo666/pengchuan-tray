@@ -32,11 +32,15 @@ internal sealed class LocalSendSendForm : Form
     private readonly Button _favorite = new();
     private readonly Button _manual = new();
 
-    public LocalSendSendForm(string[] paths, List<string> favorites, Action<List<string>> saveFavorites)
+    private readonly LocalSendCertificate? _identity;
+
+    public LocalSendSendForm(string[] paths, List<string> favorites, Action<List<string>> saveFavorites,
+        LocalSendCertificate? identity = null)
     {
         _paths = paths;
         _favorites = favorites;
         _saveFavorites = saveFavorites;
+        _identity = identity;
         Text = "用贴传发到附近设备（LocalSend）";
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -123,7 +127,7 @@ internal sealed class LocalSendSendForm : Form
         SetBusy("正在扫描局域网…");
         try
         {
-            _sender ??= new LocalSendSender(_ => { });
+            _sender ??= new LocalSendSender(_ => { }, _identity);
             _peers = await _sender.DiscoverAsync().ConfigureAwait(true);
             MergeFavorites();
             _list.Items.Clear();
@@ -227,14 +231,31 @@ internal sealed class LocalSendSendForm : Form
         {
             return;
         }
-        var text = box.Text.Trim();
+        var text = box.Text.Trim().Replace('：', ':').Trim(); // 中文输入法常打成全角冒号
         if (text.Length == 0)
         {
             return;
         }
         var parts = text.Split(':');
+        if (!System.Net.IPAddress.TryParse(parts[0].Trim(), out var parsed) ||
+            parsed.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            MessageBox.Show(this, "IP 格式不正确，请输入 IPv4 地址，例如 192.168.1.8 或 192.168.1.8:53317",
+                "贴传", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
         var ip = parts[0].Trim();
-        var port = parts.Length > 1 && int.TryParse(parts[1], out var p) ? p : LocalSendProtocol.DefaultPort;
+        var port = LocalSendProtocol.DefaultPort;
+        if (parts.Length > 1)
+        {
+            if (!int.TryParse(parts[1].Trim(), out var p) || p < 1 || p > 65535)
+            {
+                MessageBox.Show(this, "端口需为 1-65535 的数字，或留空使用默认 53317",
+                    "贴传", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            port = p;
+        }
         _peers.Add(new LocalSendPeer
         {
             Address = ip,
@@ -266,7 +287,7 @@ internal sealed class LocalSendSendForm : Form
         SetBusy("正在发送…");
         try
         {
-            _sender ??= new LocalSendSender(_ => { });
+            _sender ??= new LocalSendSender(_ => { }, _identity);
             var progress = new Progress<string>(text => _status.Text = text);
             var result = await _sender.SendAsync(_peers[index], _paths, progress, _pin.Text.Trim())
                 .ConfigureAwait(true);
@@ -331,6 +352,18 @@ internal static class LocalSendSendCommand
         var result = 1;
         // 收藏列表从设置读取；保存时写回同一个设置对象（Load/Save 都在 AppSettings 内）
         var settings = AppSettings.Load();
+
+        // 身份证书：与托盘接收端同一张（同一目录同一文件）。
+        // 官方 LocalSend 1.19+ 强制 mTLS，没有它连不上官方设备。
+        LocalSendCertificate? identity = null;
+        try
+        {
+            identity = new LocalSendCertificate(settings.ResolvedLocalSendSaveDir, _ => { });
+        }
+        catch
+        {
+            // 证书生成失败时不阻断窗口：仍可给贴传自有接收端发文件
+        }
         var thread = new Thread(() =>
         {
             Application.EnableVisualStyles();
@@ -338,7 +371,7 @@ internal static class LocalSendSendCommand
             {
                 settings.LocalSendFavorites = list;
                 settings.Save();
-            });
+            }, identity);
             Application.Run(form);
             result = 0;
         });

@@ -32,7 +32,7 @@ internal sealed class LocalSendCertificate
     /// <summary>用于 SslStream 服务端握手的证书（含私钥）。</summary>
     public X509Certificate2 Certificate { get; }
 
-    /// <summary>协议里的 fingerprint：证书 DER 的 SHA-256（小写十六进制）。</summary>
+    /// <summary>协议里的 fingerprint：证书 DER 的 SHA-256（大写十六进制，与官方一致）。</summary>
     public string Fingerprint { get; }
 
     private X509Certificate2 LoadOrCreate()
@@ -43,12 +43,15 @@ internal sealed class LocalSendCertificate
             try
             {
                 var loaded = LoadPersisted(_pfxPath);
-                if (loaded.HasPrivateKey && loaded.NotAfter > DateTime.Now.AddDays(30))
+                if (loaded.HasPrivateKey && loaded.NotAfter > DateTime.Now.AddDays(30) && IsSuitable(loaded))
                 {
                     _log($"LocalSend 证书已复用：有效期至 {loaded.NotAfter:yyyy-MM-dd}");
                     return loaded;
                 }
-                _log("LocalSend 证书将过期，重新生成");
+                // 旧格式证书（CN 不对 / 缺 clientAuth EKU）对官方 LocalSend 不可用，
+                // 必须重新生成——否则发给官方的连接依然会被按「无证书」拒绝。
+                _log("LocalSend 旧证书不符合当前要求（CN 或 EKU），重新生成");
+                try { File.Delete(_pfxPath); } catch { /* 下面会覆盖 */ }
             }
             catch (Exception ex)
             {
@@ -56,14 +59,24 @@ internal sealed class LocalSendCertificate
             }
         }
 
-        // CN 只用于人眼识别，协议不校验它
+        // CN 必须是 "CN=LocalSend User"（2026-12-13 实测根因）：
+        //   官方 LocalSend 1.19+ 强制 mTLS，rustls 服务端的 CertificateRequest 里
+        //   带的 CA 提示就是它自己的 DN（CN=LocalSend User）；Windows schannel 只会把
+        //   「签发者能匹配提示」的证书作为客户端证书发出。用别的 CN 时 schannel 静默不发证书，
+        //   官方按「无证书」拒绝 —— 表现为 TLS 握手成功但请求立刻被 RST，
+        //   排查时极具误导性（客户端以为握手正常）。
+        //   协议本身不校验 CN（身份只看证书指纹），这里对齐纯粹是为了过 schannel 的选择逻辑。
         using var rsa = RSA.Create(2048);
         var request = new CertificateRequest(
-            "CN=PengchuanTray LocalSend", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            "CN=LocalSend User", rsa, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
 
-        // 仅用于 TLS 服务端：需要 Server Authentication EKU
-        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
-            new OidCollection { new("1.3.6.1.5.5.7.3.1") }, critical: false));
+        // EKU 必须同时含 serverAuth 与 clientAuth：本证书既是本机 HTTPS 服务端证书，
+        // 又要能作为客户端证书发给官方 LocalSend。只有 serverAuth 时，
+        // schannel 会因「不具备客户端认证用途」而拒绝使用它。
+        var eku = new OidCollection();
+        eku.Add(new Oid("1.3.6.1.5.5.7.3.1")); // serverAuth
+        eku.Add(new Oid("1.3.6.1.5.5.7.3.2")); // clientAuth
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(eku, critical: false));
         request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
         request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, false));
 
@@ -99,6 +112,37 @@ internal sealed class LocalSendCertificate
             | X509KeyStorageFlags.PersistKeySet
             | X509KeyStorageFlags.UserKeySet);
 
+    /// <summary>
+    /// 证书是否满足当前要求：CN=LocalSend User（过 schannel 的 CA 提示过滤）
+    /// 且 EKU 含 clientAuth（能作为客户端证书发给官方 LocalSend）。
+    /// </summary>
+    private static bool IsSuitable(X509Certificate2 cert)
+    {
+        if (!string.Equals(cert.Subject, "CN=LocalSend User", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        foreach (var ext in cert.Extensions)
+        {
+            if (ext is X509EnhancedKeyUsageExtension eku)
+            {
+                foreach (var oid in eku.EnhancedKeyUsages)
+                {
+                    if (oid.Value == "1.3.6.1.5.5.7.3.2") // clientAuth
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 协议里的 fingerprint：证书 DER 的 SHA-256。
+    /// 用**大写**十六进制——与官方实现一致（官方 fingerprint_from_cert_der 输出大写），
+    /// 官方用大写计算后与我们 announce 里声明的值比对，格式对齐避免任何大小写歧义。
+    /// </summary>
     private static string ComputeFingerprint(X509Certificate2 cert)
-        => Convert.ToHexString(SHA256.HashData(cert.RawData)).ToLowerInvariant();
+        => Convert.ToHexString(SHA256.HashData(cert.RawData));
 }

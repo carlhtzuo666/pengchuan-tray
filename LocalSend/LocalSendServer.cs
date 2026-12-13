@@ -431,7 +431,12 @@ internal sealed class LocalSendServer : IDisposable
             await WriteEmptyAsync(stream, 403, ct).ConfigureAwait(false);
             return;
         }
-        if (request.ContentLength <= 0)
+        // 上传体两种形式：定长（Content-Length）或分块（Transfer-Encoding: chunked）。
+        // 官方 LocalSend 的 Rust 客户端上传用 chunked（2026-12-13 实测 CLI 返回 400），
+        // 只认 Content-Length 会把官方客户端的上传全部拒掉。
+        var isChunked = request.Headers.TryGetValue("Transfer-Encoding", out var te)
+                        && te.Contains("chunked", StringComparison.OrdinalIgnoreCase);
+        if (request.ContentLength <= 0 && !isChunked)
         {
             await WriteEmptyAsync(stream, 400, ct).ConfigureAwait(false);
             return;
@@ -442,7 +447,9 @@ internal sealed class LocalSendServer : IDisposable
         string actualHash;
         try
         {
-            actualHash = await CopyBodyToFileAsync(stream, request.ContentLength, tempPath, ct).ConfigureAwait(false);
+            actualHash = isChunked
+                ? await CopyChunkedBodyToFileAsync(stream, tempPath, ct).ConfigureAwait(false)
+                : await CopyBodyToFileAsync(stream, request.ContentLength, tempPath, ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -500,6 +507,98 @@ internal sealed class LocalSendServer : IDisposable
         }
         sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
         return Convert.ToHexString(sha.Hash!).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// 以 HTTP/1.1 chunked 编码读取请求体并写入文件，同时计算 SHA-256。
+    /// 帧格式：`&lt;hex size&gt;[;ext]\r\n&lt;data&gt;\r\n`，size=0 结束（其后可能有 trailer 头，读到空行为止）。
+    /// </summary>
+    private static async Task<string> CopyChunkedBodyToFileAsync(
+        Stream stream, string path, CancellationToken ct)
+    {
+        await using var file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None,
+            81920, useAsync: true);
+        using var sha = SHA256.Create();
+        var buffer = new byte[81920];
+
+        while (true)
+        {
+            var sizeLine = await ReadLineAsync(stream, ct).ConfigureAwait(false);
+            if (sizeLine is null)
+            {
+                throw new IOException("chunked 体意外结束（缺块大小行）");
+            }
+            var hex = sizeLine.Split(';')[0].Trim();
+            if (!int.TryParse(hex, System.Globalization.NumberStyles.HexNumber, null, out var chunkSize))
+            {
+                throw new IOException($"非法 chunk 大小：{sizeLine}");
+            }
+            if (chunkSize == 0)
+            {
+                // 读掉 trailer（若有）直到空行
+                while (true)
+                {
+                    var trailer = await ReadLineAsync(stream, ct).ConfigureAwait(false);
+                    if (trailer is null || trailer.Length == 0)
+                    {
+                        break;
+                    }
+                }
+                break;
+            }
+
+            var remaining = chunkSize;
+            while (remaining > 0)
+            {
+                var want = (int)Math.Min(buffer.Length, remaining);
+                var read = await stream.ReadAsync(buffer.AsMemory(0, want), ct).ConfigureAwait(false);
+                if (read <= 0)
+                {
+                    throw new IOException($"chunk 数据不完整，还差 {remaining} 字节");
+                }
+                await file.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                sha.TransformBlock(buffer, 0, read, null, 0);
+                remaining -= read;
+            }
+            // 块尾 CRLF
+            var crlf = await ReadLineAsync(stream, ct).ConfigureAwait(false);
+            if (crlf is { Length: > 0 })
+            {
+                throw new IOException("chunk 尾部格式错误");
+            }
+        }
+
+        sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+        return Convert.ToHexString(sha.Hash!).ToLowerInvariant();
+    }
+
+    /// <summary>按行读取（遇 \r\n 结束，返回不含 CRLF 的内容；流结束返回 null）。</summary>
+    private static async Task<string?> ReadLineAsync(Stream stream, CancellationToken ct)
+    {
+        var bytes = new List<byte>(64);
+        var one = new byte[1];
+        while (true)
+        {
+            var n = await stream.ReadAsync(one, ct).ConfigureAwait(false);
+            if (n <= 0)
+            {
+                return bytes.Count == 0 ? null : Encoding.ASCII.GetString(bytes.ToArray());
+            }
+            if (one[0] == (byte)'\n')
+            {
+                // 去掉可能的 \r
+                if (bytes.Count > 0 && bytes[^1] == (byte)'\r')
+                {
+                    bytes.RemoveAt(bytes.Count - 1);
+                }
+                return Encoding.ASCII.GetString(bytes.ToArray());
+            }
+            bytes.Add(one[0]);
+            if (bytes.Count > 8192)
+            {
+                throw new IOException("行过长");
+            }
+        }
     }
 
     private string BuildUniquePath(string fileName)

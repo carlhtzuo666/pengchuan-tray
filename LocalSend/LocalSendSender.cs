@@ -26,21 +26,40 @@ internal sealed class LocalSendSender : IDisposable
     private readonly Action<string> _log;
     private readonly HttpClient _http;
 
-    public LocalSendSender(Action<string> log)
+    /// <summary>
+    /// 本机身份证书（2026-12-13）：官方 LocalSend 1.19+ 强制 mTLS，
+    /// 每个出站 HTTPS 请求都必须带客户端证书，否则握手后立刻被 RST。
+    /// 为空时（调试 harness）只对贴传自己的接收端可用。
+    /// </summary>
+    private readonly LocalSendCertificate? _identity;
+
+    public LocalSendSender(Action<string> log, LocalSendCertificate? identity = null)
     {
         _log = log;
-        _http = new HttpClient(new HttpClientHandler
+        _identity = identity;
+        var handler = new HttpClientHandler
         {
             // 对端是自签名证书；协议靠 fingerprint 识别设备，这里不做 CA 校验
             ServerCertificateCustomValidationCallback = (_, _, _, _) => true,
-        })
+        };
+        if (identity is not null)
+        {
+            // schannel 会把这张证书作为客户端证书发出（CN/EKU 已按官方要求配置，
+            // 见 LocalSendCertificate 的注释）。ClientCertificates 是只读属性，
+            // 但返回的集合可直接 Add。
+            handler.ClientCertificates.Add(identity.Certificate);
+        }
+        _http = new HttpClient(handler)
         {
             Timeout = TimeSpan.FromSeconds(30),
         };
     }
 
-    /// <summary>本机指纹：用一个稳定的随机串（不参与加密，仅用于区分设备）</summary>
+    /// <summary>没有身份证书时的占位指纹（仅调试用；对贴传自有接收端不校验）。</summary>
     public static string SelfFingerprint { get; } = "pengchuan-pc-" + Environment.MachineName.ToLowerInvariant();
+
+    /// <summary>对外声明的指纹：有身份证书时用证书指纹（协议要求），否则用占位值。</summary>
+    private string ClaimedFingerprint => _identity?.Fingerprint ?? SelfFingerprint;
 
     /// <summary>扫描局域网内的 LocalSend 设备（含本机正在运行的接收端）。</summary>
     public async Task<List<LocalSendPeer>> DiscoverAsync(CancellationToken ct = default)
@@ -127,7 +146,7 @@ internal sealed class LocalSendSender : IDisposable
 
         var prepareBody = LocalSendProtocol.ToJson(new
         {
-            info = LocalSendProtocol.BuildInfo("贴传电脑", SelfFingerprint, DefaultPort),
+            info = LocalSendProtocol.BuildInfo("贴传电脑", ClaimedFingerprint, DefaultPort),
             files,
         });
 
@@ -259,7 +278,7 @@ internal sealed class LocalSendSender : IDisposable
         try
         {
             var payload = LocalSendProtocol.ToJson(
-                LocalSendProtocol.BuildInfo("贴传电脑", SelfFingerprint, DefaultPort));
+                LocalSendProtocol.BuildInfo("贴传电脑", ClaimedFingerprint, DefaultPort));
             using var content = new StringContent(payload, Encoding.UTF8, "application/json");
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(ProbeTimeoutMs);

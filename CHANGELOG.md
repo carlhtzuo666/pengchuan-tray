@@ -24,8 +24,34 @@
 - 发送窗口新增「收藏」「手动 IP」两个按钮；扫描不到设备时可手填 `IP[:端口]` 直连
 - 收藏设备在列表里即使当前扫不到也会出现（`DeviceType=收藏`）
 
+### 与官方 LocalSend 1.19.1 的互通（2026-12-13 实测后修复三处）
+
+拿官方 Windows 客户端（GUI v1.19.1 + CLI）实测双向互通，暴露出三个真问题并已修复：
+
+1. **官方强制 mTLS，而 schannel 不发我们的证书** —— 现象：TLS 握手"成功"、请求立刻被 RST，
+   极具误导性。根因三连：
+   - rustls 服务端的 CA 提示是 `CN=LocalSend User`，schannel 只发「签发者匹配提示」的证书
+     → 证书 CN 必须对齐官方（协议本身只看指纹，不校验 CN）；
+   - EKU 必须含 clientAuth（只有 serverAuth 时被静默丢弃）；
+   - 私钥必须在真实密钥容器（PFX 持久化 PersistKeySet）—— 与服务端临时密钥坑同类。
+   证书因此重新生成（CN=LocalSend User + 双 EKU），旧格式证书启动时自动检测并替换。
+2. **官方上传用 chunked 编码** —— 我方只认 Content-Length，把官方 GUI/CLI 的上传全拒成 400。
+   已实现 HTTP/1.1 chunked 解码（边收边算 SHA-256）。
+3. **我方 register 回包没带客户端证书** —— 同一 mTLS 根因，日志里表现为"向 X 自报异常"。
+   已挂上身份证书，回包正常。
+
+兼容性事实（写进说明书）：
+- 官方 CLI **明确不支持发送带 PIN**（输出原话 `PIN required (not supported by the CLI)`）——
+  贴传开 PIN 时官方 CLI 发不过来，这是对方能力边界，不是我方缺陷；托盘菜单可关 PIN。
+- 端口共存实测通过：官方占 53317 时贴传自动回落 53318，announce 声明新端口，
+  官方据此发现并连接贴传；反向 CLI `--port 53319` 同机共存正常。
+
 ### 验证
 
+- 互通实测（官方 v1.19.1 GUI + CLI）：
+  - 场景 A 贴传→官方：官方 receive_history 记录 `compat-test.txt 50字节 senderAlias=贴传电脑`，文件落盘一致
+  - 场景 B 官方 CLI→贴传：`Sent 1 file (60 B)` + 我方日志 `已收到 …（60 字节）` + 内容一致
+  - 发现双向：官方 Send 页显示「贴传-本机测试」；我方扫到官方（Fresh Orange）与 CLI（30-0001-23266）
 - PIN：harness 7 项断言全过（不填→401 且不落盘、填错→拒绝、填对→成功且内容一致）；
   装机后真实 `POST /prepare-upload` 不带 PIN → **HTTP 401**
 - 目录：harness 8 项断言全过（`folder/a.txt`、`folder/sub/b.txt` 结构还原、内容一致、
