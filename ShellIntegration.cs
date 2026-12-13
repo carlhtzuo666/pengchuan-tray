@@ -35,6 +35,14 @@ internal static class ShellIntegration
     /// </summary>
     private const string MenuText = "用贴传发送到手机";
 
+    /// <summary>LocalSend 右键项：发给装了 LocalSend 的任意设备（手机/平板/电脑）</summary>
+    private const string LocalSendVerbKeyName = "PengchuanLocalSend";
+
+    private const string LocalSendMenuText = "用贴传发到附近设备（LocalSend）";
+
+    private static string LocalSendVerbKeyPath =>
+        $@"Software\Classes\*\shell\{LocalSendVerbKeyName}";
+
     /// <summary>注册表根路径（HKCU，无需管理员）。</summary>
     private static string VerbKeyPath =>
         $@"Software\Classes\*\shell\{VerbKeyName}";
@@ -249,6 +257,7 @@ internal static class ShellIntegration
             // %1 由资源管理器替换为被右键的文件绝对路径（含空格/中文都会正确转义）。
             cmd.SetValue(null, $"{prefix} --send \"%1\"", RegistryValueKind.String);
 
+            InstallLocalSendVerb(prefix);
             NotifyShellChanged();
             // 关键：把「发送命令前缀」写进注册表，供 Windows 11 主菜单的 COM 扩展读取。
             // 该扩展运行在 dllhost.exe 里，靠这个值找到真正可运行的托盘 exe
@@ -465,6 +474,35 @@ internal static class ShellIntegration
         }
     }
 
+    /// <summary>
+    /// 安装「发到附近设备（LocalSend）」右键动词（2026-12-13）。
+    /// 与「发送到手机」并列，互不影响：一个走贴传自有协议，一个走 LocalSend 协议。
+    /// </summary>
+    private static void InstallLocalSendVerb(string commandPrefix)
+    {
+        try
+        {
+            using var verb = Registry.CurrentUser.CreateSubKey(LocalSendVerbKeyPath, writable: true);
+            if (verb is null)
+            {
+                return;
+            }
+            verb.SetValue(null, LocalSendMenuText, RegistryValueKind.String);
+            var iconSource = Path.Combine(AppContext.BaseDirectory, "PengchuanTray.exe");
+            if (File.Exists(iconSource))
+            {
+                verb.SetValue("Icon", $"\"{iconSource}\",0", RegistryValueKind.String);
+            }
+            verb.SetValue("MultiSelectModel", "Single", RegistryValueKind.String);
+            using var cmd = verb.CreateSubKey("command", writable: true);
+            cmd?.SetValue(null, $"{commandPrefix} --localsend-send \"%1\"", RegistryValueKind.String);
+        }
+        catch
+        {
+            // 右键项装不上不影响主功能（托盘里仍可手动发送）
+        }
+    }
+
     /// <summary>卸载右键菜单（精确删除自己写的整棵子键，不碰别人）。</summary>
     public static (bool Ok, string Message) Uninstall()
     {
@@ -477,6 +515,19 @@ internal static class ShellIntegration
             if (parent is not null && parent.OpenSubKey(VerbKeyName) is not null)
             {
                 parent.DeleteSubKeyTree(VerbKeyName, throwOnMissingSubKey: false);
+            }
+            try
+            {
+                using var shellParent = Registry.CurrentUser.OpenSubKey(
+                    @"Software\Classes\*\shell", writable: true);
+                if (shellParent is not null && shellParent.OpenSubKey(LocalSendVerbKeyName) is not null)
+                {
+                    shellParent.DeleteSubKeyTree(LocalSendVerbKeyName, throwOnMissingSubKey: false);
+                }
+            }
+            catch
+            {
+                // LocalSend 项可能不存在，忽略
             }
             TryDeleteSendToShortcut();
             // 一并移除 Win11 主菜单扩展包，否则主菜单里那一项仍会残留

@@ -91,6 +91,13 @@ internal static class Program
                 return SendCommand.RunAsync(args).GetAwaiter().GetResult();
             }
 
+            // 右键「发到附近设备（LocalSend）」的信使模式（2026-12-13）：
+            // 同样必须在单实例判定之前分流，否则第二个进程会被判「已有实例」而静默退出。
+            if (args.Length > 0 && args[0] == "--localsend-send")
+            {
+                return LocalSend.LocalSendSendCommand.Run(args.Skip(1).ToArray());
+            }
+
             // 重复实例让位（2026-12-07 修）：
             // 这段原本用来让「开发实例」给「MSIX 打包实例」让路，判据是
             // GetProcessesByName("PengchuanTray").Length > 0 —— **它把自己也算进去了**，

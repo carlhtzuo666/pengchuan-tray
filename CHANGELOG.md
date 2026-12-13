@@ -1,3 +1,36 @@
+## [0.6.0] - 2026-12-13
+
+**LocalSend 双向打通**：电脑也能主动把文件发给装了 LocalSend 的手机 / 平板 / 电脑。
+
+### 背景
+
+0.5.x 只做了 PC 端**接收**，手机端 0.5.x 做**发送**——「互通」还差一半。
+本次补上 PC 发送，右键文件即可发到附近设备。
+
+### 新增
+
+- `LocalSend/LocalSendSender.cs`：PC 端发送方
+  - `DiscoverAsync()`：按协议 §3.2 单播探测本机 /24 网段（并发 32、单请求 700ms），
+    列出附近 LocalSend 设备；本机会被标记 `[本机]`
+  - `SendAsync()`：先算 SHA-256 → `prepare-upload` 拿 sessionId/token → 流式 `upload`
+  - 复用 `LocalSendProtocol` / `LocalSendCertificate`，与接收端协议实现同一份
+- `LocalSend/LocalSendSendForm.cs`：设备选择窗口（扫描 → 列表 → 发送 → 结果），
+  回车＝发送（`AcceptButton`），双击设备也可发送
+- 新增右键菜单动词 `HKCU\Software\Classes\*\shell\PengchuanLocalSend`
+  - 菜单文字：**用贴传发到附近设备（LocalSend）**
+  - 命令：`"...\PengchuanTray.exe" --localsend-send "%1"`
+  - 与既有「用贴传发送到手机」并列，互不影响（一个走贴传自有协议，一个走 LocalSend）
+- `Program.cs` 新增 `--localsend-send` 分派，**同样放在单实例判定之前**
+  （否则第二个进程会被判「已有实例」静默退出，表现为右键没反应）
+- 卸载右键菜单时一并清理这个新动词
+
+### 验证
+
+- 自动化链路（本进程同时起接收端 + 发送方）：扫描到设备 → 发送 → 对端落盘 → 内容一致，6 项断言全过
+- 真实右键调用：`--localsend-send <文件>` 拉起窗口（标题「用贴传发到附近设备（LocalSend）」）
+  → 列表显示 `[本机] 贴传-本机测试 · desktop · 192.168.3.12:53317` → 发送
+  → 托盘日志 `LocalSend 已收到：uirightclick-test.txt（72 字节，来自 贴传电脑）`，内容核对一致
+- 注册表核对：两个动词的菜单文字、命令、MultiSelectModel 均正确
 ## [0.5.0] - 2026-12-12
 
 **接入 LocalSend 协议（PC 端）**：装了 LocalSend 的手机 / 电脑可以直接把文件发给贴传电脑端。
