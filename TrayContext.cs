@@ -2876,11 +2876,32 @@ public sealed class TrayContext : ApplicationContext
     /// </summary>
     private void EnsureDefaultStartup()
     {
-        if (!_settings.StartupDefaultApplied && SetStartup(true))
+        var command = StartupCommand();
+        if (!_settings.StartupDefaultApplied)
         {
-            _settings.StartupDefaultApplied = true;
-            _settings.Save();
+            if (SetStartup(true))
+            {
+                _settings.StartupDefaultApplied = true;
+                _settings.Save();
+            }
         }
+        else if (!AppRuntime.IsPackaged && IsStartupEnabled())
+        {
+            // 只要计划任务还在，就在每次启动时重写一次，确保它的 Execute 始终指向当前 exe。
+            // 不能只比对 StartupTaskTarget：该值记录的是「我们上次写了什么」，任务本身可能被
+            // 旧版本或另一个副本改写（2026-12-15 实测：本机任务指向 D:\outputs\release-smoke\
+            // 的旧 0.4.3，旧 exe 先占住进程名，新版本每次启动都静默退出、表现为打不开）。
+            if (!string.Equals(_settings.StartupTaskTarget, command, StringComparison.OrdinalIgnoreCase))
+            {
+                Log($"自启任务目标与当前路径不一致（记录={_settings.StartupTaskTarget}），重写为：{command}");
+            }
+            if (SetStartup(true))
+            {
+                _settings.Save();
+            }
+        }
+        // 统一登录自启入口为计划任务，顺手清掉旧版本/手工遗留的启动文件夹快捷方式
+        ClearLegacyStartupShortcut();
         _startupItem.Checked = IsStartupEnabled();
     }
 
@@ -2894,7 +2915,7 @@ public sealed class TrayContext : ApplicationContext
     ///     还能用 `/delay` 避开开机高峰，观感与行为都更接近正规软件。
     ///   · 兼容既有安装：写入新任务的同时清掉历史 Run 键，避免开机被拉起两份。
     /// </summary>
-    private static bool SetStartup(bool enabled)
+    private bool SetStartup(bool enabled)
     {
         // MSIX（Microsoft Store）形态：登录自启由包清单声明的 startupTask 扩展负责。
         // 沙箱内注册 schtasks 计划任务会被 Store 审核拒绝，因此这里必须分流，
@@ -2907,39 +2928,58 @@ public sealed class TrayContext : ApplicationContext
         {
             if (enabled)
             {
-                var psi = new ProcessStartInfo("schtasks.exe")
-                {
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true
-                };
-                // 注意：这里**不要**手动把内层引号转义成 \"。
-                // ArgumentList 会按 Windows 命令行规则自动加引号与转义；
-                // 再手动转义一次，schtasks 落库的 Execute 字段就会变成字面 \"D:\...\"
-                // 这种带反斜杠的非法路径，任务能建成功但一执行就失败
-                //（2026-11-16 实测：Get-ScheduledTask 的 Execute 含 \" 且 Test-Path 为 False）。
                 var command = StartupCommand();
-                psi.ArgumentList.Add("/create");
-                psi.ArgumentList.Add("/tn");
-                psi.ArgumentList.Add(StartupTaskName);
-                psi.ArgumentList.Add("/tr");
-                psi.ArgumentList.Add(command);
-                psi.ArgumentList.Add("/sc");
-                psi.ArgumentList.Add("onlogon");
-                psi.ArgumentList.Add("/delay");
-                psi.ArgumentList.Add("0000:30");
-                psi.ArgumentList.Add("/f");
-                using var create = Process.Start(psi);
-                if (create is null)
+                // 用任务 XML 导入，而不是 schtasks /create /tr /sc onlogon：
+                // 命令行创建的任务默认带 DisallowStartIfOnBatteries=true / StopIfGoingOnBatteries=true，
+                // 笔记本用电池时登录自启和手动触发都会被任务计划静默排队不执行
+                //（2026-12-15 实测：电池供电下 schtasks /run 返回成功，任务 State 停在 Queued，
+                //  没有产生任何进程；同时默认 ExecutionTimeLimit=PT72H 会在 72 小时后强杀常驻托盘）。
+                // XML 里显式关闭电池限制并把执行时限设为 PT0S（无限制）。
+                var xmlPath = Path.Combine(AppSettings.DataDirectory(), "startup-task.xml");
+                try
                 {
-                    return false;
+                    File.WriteAllText(
+                        xmlPath,
+                        BuildStartupTaskXml(),
+                        new System.Text.UnicodeEncoding(false, true));
+                    var psi = new ProcessStartInfo("schtasks.exe")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    };
+                    psi.ArgumentList.Add("/create");
+                    psi.ArgumentList.Add("/tn");
+                    psi.ArgumentList.Add(StartupTaskName);
+                    psi.ArgumentList.Add("/xml");
+                    psi.ArgumentList.Add(xmlPath);
+                    psi.ArgumentList.Add("/f");
+                    using var create = Process.Start(psi);
+                    if (create is null)
+                    {
+                        return false;
+                    }
+                    create.WaitForExit(15000);
+                    if (create.ExitCode != 0)
+                    {
+                        Log($"创建计划任务失败 code={create.ExitCode} {create.StandardError.ReadToEnd()}");
+                        return false;
+                    }
                 }
-                create.WaitForExit(15000);
-                if (create.ExitCode != 0)
+                finally
                 {
-                    Log($"创建计划任务失败 code={create.ExitCode} {create.StandardError.ReadToEnd()}");
-                    return false;
+                    try
+                    {
+                        if (File.Exists(xmlPath))
+                        {
+                            File.Delete(xmlPath);
+                        }
+                    }
+                    catch
+                    {
+                        // 临时 XML 删除失败不影响主流程
+                    }
                 }
             }
             else
@@ -2958,8 +2998,11 @@ public sealed class TrayContext : ApplicationContext
                 using var del = Process.Start(psi);
                 del?.WaitForExit(15000);
             }
-            // 无论开还是关，都顺手清掉历史 Run 键（旧版本会写，留着会重复拉起）
+            // 记录本次落库的启动命令，供启动时判断任务是否指向旧路径
+            _settings.StartupTaskTarget = enabled ? StartupCommand() : string.Empty;
+            // 无论开还是关，都顺手清掉历史 Run 键与旧版启动文件夹快捷方式（留着会重复拉起）
             ClearLegacyRunEntry();
+            ClearLegacyStartupShortcut();
             return true;
         }
         catch (Exception ex)
@@ -2977,6 +3020,32 @@ public sealed class TrayContext : ApplicationContext
             using var key = Registry.CurrentUser.OpenSubKey(
                 @"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
             key?.DeleteValue("PengchuanTray", throwOnMissingValue: false);
+        }
+        catch
+        {
+            // 清理失败不影响主流程
+        }
+    }
+
+    /// <summary>
+    /// 删除启动文件夹里的旧版快捷方式「贴传助手.lnk」。
+    /// 登录自启统一走计划任务；快捷方式留着会与任务同时拉起两个实例，
+    /// 其中一个只能静默退出（2026-12-15 排查时本机两者并存）。
+    /// </summary>
+    private static void ClearLegacyStartupShortcut()
+    {
+        try
+        {
+            var startup = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+            if (string.IsNullOrWhiteSpace(startup))
+            {
+                return;
+            }
+            var shortcut = Path.Combine(startup, "贴传助手.lnk");
+            if (File.Exists(shortcut))
+            {
+                File.Delete(shortcut);
+            }
         }
         catch
         {
@@ -3168,6 +3237,55 @@ public sealed class TrayContext : ApplicationContext
         }
         return $"\"{process}\"";
     }
+
+    /// <summary>
+    /// 构建登录自启计划任务 XML：
+    ///   · LogonTrigger + PT30S 延时，登录后一次性触发（不是周期轮询）；
+    ///   · 仅当前用户交互令牌、最低权限；
+    ///   · DisallowStartIfOnBatteries=false / StopIfGoingOnBatteries=false（电池供电也启动）；
+    ///   · ExecutionTimeLimit=PT0S（常驻托盘不被 72 小时默认时限强杀）。
+    /// </summary>
+    private static string BuildStartupTaskXml()
+    {
+        var process = Environment.ProcessPath ?? string.Empty;
+        var entry = Environment.GetCommandLineArgs().FirstOrDefault() ?? string.Empty;
+        var arguments = process.EndsWith("dotnet.exe", StringComparison.OrdinalIgnoreCase) &&
+                        entry.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+            ? $"\"{entry}\""
+            : string.Empty;
+        var exeXml = EscapeXml(process);
+        var argumentXml = EscapeXml(arguments);
+        return "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+               "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+               "  <RegistrationInfo><Description>贴传助手登录自启</Description></RegistrationInfo>\r\n" +
+               "  <Triggers><LogonTrigger><Enabled>true</Enabled><Delay>PT30S</Delay></LogonTrigger></Triggers>\r\n" +
+               "  <Principals><Principal id=\"Author\"><LogonType>InteractiveToken</LogonType>" +
+               "<RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\r\n" +
+               "  <Settings>\r\n" +
+               "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n" +
+               "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n" +
+               "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n" +
+               "    <AllowHardTerminate>true</AllowHardTerminate>\r\n" +
+               "    <StartWhenAvailable>false</StartWhenAvailable>\r\n" +
+               "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n" +
+               "    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>\r\n" +
+               "    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n" +
+               "    <Enabled>true</Enabled>\r\n" +
+               "    <Hidden>false</Hidden>\r\n" +
+               "    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n" +
+               "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
+               "    <Priority>7</Priority>\r\n" +
+               "  </Settings>\r\n" +
+               "  <Actions Context=\"Author\"><Exec>\r\n" +
+               $"    <Command>{exeXml}</Command>\r\n" +
+               (argumentXml.Length > 0 ? $"    <Arguments>{argumentXml}</Arguments>\r\n" : string.Empty) +
+               "  </Exec></Actions>\r\n" +
+               "</Task>\r\n";
+    }
+
+    /// <summary>XML 文本转义（只处理会破坏元素文本的 &amp; &lt; &gt;）</summary>
+    private static string EscapeXml(string value) =>
+        value.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
 
     private void OpenUrl(string url)
     {

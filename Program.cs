@@ -107,12 +107,58 @@ internal static class Program
             if (!IsPackaged() && !args.Any(a => a.Equals("--allow-dev", StringComparison.OrdinalIgnoreCase)))
             {
                 var self = Environment.ProcessId;
+                var currentExe = Environment.ProcessPath ?? string.Empty;
                 var others = Process.GetProcessesByName("PengchuanTray")
-                    .Count(p => p.Id != self);
-                if (others > 0)
+                    .Where(p => p.Id != self)
+                    .ToList();
+                if (others.Count > 0)
                 {
-                    Log($"已有一个托盘实例在运行（另有 {others} 个），本次启动退出");
-                    return 0;
+                    // 同名但不同路径 = 另一个安装副本（典型：旧版本仍由旧的登录自启任务拉起）。
+                    // 它先占住进程名时，新版本的每次启动都会在这里静默退出，用户表现为
+                    // 「双击没反应 / 托盘又打不开了」（2026-12-15 真实故障：计划任务指向
+                    // D:\outputs\release-smoke\PengchuanTray.exe 的旧 0.4.3）。
+                    // 同路径多实例（启动文件夹 + 计划任务同时触发）仍按原逻辑静默让位；
+                    // 不同路径时由当前新启动的版本结束旧副本并接管。
+                    var replaced = 0;
+                    foreach (var other in others)
+                    {
+                        string? otherPath = null;
+                        try
+                        {
+                            otherPath = other.MainModule?.FileName;
+                        }
+                        catch
+                        {
+                            // 取不到路径时保守按「同路径」处理，避免误杀
+                        }
+                        if (string.IsNullOrEmpty(otherPath) ||
+                            string.Equals(otherPath, currentExe, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                        Log($"发现另一路径的托盘实例 pid={other.Id} path={otherPath}，尝试结束旧副本");
+                        try
+                        {
+                            other.Kill();
+                            other.WaitForExit(3000);
+                            replaced++;
+                        }
+                        catch (Exception ex)
+                        {
+                            Log($"结束旧副本失败：{ex.Message}");
+                        }
+                    }
+                    var remaining = Process.GetProcessesByName("PengchuanTray")
+                        .Count(p => p.Id != self);
+                    if (remaining > 0)
+                    {
+                        Log($"已有一个托盘实例在运行（另有 {remaining} 个），本次启动退出");
+                        return 0;
+                    }
+                    if (replaced > 0)
+                    {
+                        Log($"已结束 {replaced} 个旧路径实例，由当前版本继续启动");
+                    }
                 }
             }
 

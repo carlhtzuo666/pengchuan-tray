@@ -117,6 +117,13 @@ public sealed class AppSettings
     /// </summary>
     public bool StartupDefaultApplied { get; set; }
 
+    /// <summary>
+    /// 最近一次写入计划任务时记录的启动命令行（StartupCommand()）。
+    /// 用途：升级换目录后计划任务仍指向旧 exe（2026-12-15 真实故障），
+    /// 启动时对比该值与当前 StartupCommand()，不一致就重写任务实现自愈。
+    /// </summary>
+    public string StartupTaskTarget { get; set; } = string.Empty;
+
     /// <summary>下载目录；空则用系统「下载」文件夹（2026-11-24 用户明确要求）</summary>
     public string DownloadFolder { get; set; } = string.Empty;
 

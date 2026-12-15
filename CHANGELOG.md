@@ -1,3 +1,27 @@
+## [0.7.1] - 2026-12-15
+
+### 托盘「打不开」修复（根因：旧计划任务指向旧路径）
+
+- 现象：双击 `D:\PengchuanTray\PengchuanTray.exe` 没反应，`startup.log` 反复记录
+  「已有一个托盘实例在运行（另有 1 个），本次启动退出」。
+- 根因：计划任务「贴传助手」是 2026-12-07 在 `D:\outputs\release-smoke\` 调试时注册的旧任务，
+  其 Action 指向 `D:\outputs\release-smoke\PengchuanTray.exe`（旧 0.4.3）。每次登录它先拉起旧实例，
+  新 exe 启动时按同名进程判重静默退出；`StartupDefaultApplied=true` 又使默认自启不会重写任务。
+  启动文件夹里还有旧版快捷方式 `贴传助手.lnk`，与任务同时拉起两个实例。
+- 修复：
+  - `AppSettings.StartupTaskTarget` 记录最近写入任务的启动命令行（仅作日志诊断）；
+  - `TrayContext.EnsureDefaultStartup()` 任务存在时每次启动都按当前 `StartupCommand()` 重写，
+    确保 Execute 始终指向当前 exe；
+  - `TrayContext.ClearLegacyStartupShortcut()` 清理启动文件夹旧快捷方式，登录自启统一走计划任务；
+  - `Program.Main` 重复实例判定：同名进程若来自不同路径（旧副本），结束旧副本并由新版本接管；
+    同路径多实例仍静默让位，避免开机弹窗。
+- 补充修复（2026-12-15 下午实测）：`schtasks /create` 生成的任务默认带
+  `DisallowStartIfOnBatteries=true` 与 `StopIfGoingOnBatteries=true`，笔记本用电池时
+  登录自启和手动触发都会被任务计划静默排队（任务 State 停在 `Queued`、进程不启动）；
+  默认 `ExecutionTimeLimit=PT72H` 还会在 72 小时后强杀常驻托盘。
+  `TrayContext.SetStartup()` 改为导入任务 XML（`BuildStartupTaskXml()`），
+  显式关闭电池限制、把执行时限设为 `PT0S`，其余保持 `onlogon` + 30 秒延时。
+
 ## [0.7.0] - 2026-12-13
 
 按用户指定顺序补齐 LocalSend 三处短板：**PIN 保护 → 目录发送 → 收藏/手动 IP**。
