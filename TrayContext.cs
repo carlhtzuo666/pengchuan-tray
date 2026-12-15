@@ -300,6 +300,18 @@ public sealed class TrayContext : ApplicationContext
     /// <summary>模型下载进行中标志：防止重复点击并发下载</summary>
     private bool _voiceModelDownloading;
 
+    /// <summary>右键菜单顶部「最近验证码」兜底行（点击复制最近一次收到的验证码）</summary>
+    private readonly ToolStripMenuItem _lastCodeItem;
+    /// <summary>「最近验证码」行配套分隔线（无验证码时与菜单项一起隐藏）</summary>
+    private readonly ToolStripSeparator _lastCodeSeparator;
+    /// <summary>最近一次收到的验证码（仅内存保留，用于菜单兜底复制；不写日志、不落盘）</summary>
+    private string _lastCode = string.Empty;
+    /// <summary>当前气泡关联的验证码：非空时点击气泡即复制它，其它气泡不响应</summary>
+    private string _balloonActionCode = string.Empty;
+    /// <summary>上次弹验证码气泡的验证码与时间（同一验证码 60 秒内不重复推送）</summary>
+    private string _lastCodeNotified = string.Empty;
+    private DateTime _lastCodeNotifiedUtc = DateTime.MinValue;
+
     /// <summary>语音用例编排器；未开启时为 null</summary>
     private VoiceInput.Application.DictationController? _dictation;
     /// <summary>全局鼠标钩子（中键长按 + 双击发送）</summary>
@@ -391,7 +403,14 @@ public sealed class TrayContext : ApplicationContext
         _localSendPinItem = new ToolStripMenuItem("LocalSend：PIN 保护", null, (_, _) => ToggleLocalSendPin());
         _localSendRegenPinItem = new ToolStripMenuItem("LocalSend：重新生成 PIN", null, (_, _) => RegenerateLocalSendPin());
 
+        // 最近验证码兜底行（UI 规范 §5.3）：有验证码到达后才显示，点击复制到剪贴板
+        _lastCodeItem = new ToolStripMenuItem("验证码（暂无）", null, (_, _) => CopyLastCode());
+        _lastCodeItem.Visible = false;
+        _lastCodeSeparator = new ToolStripSeparator();
+        _lastCodeSeparator.Visible = false;
         var menu = new ContextMenuStrip();
+        menu.Items.Add(_lastCodeItem);
+        menu.Items.Add(_lastCodeSeparator);
         menu.Items.Add(_statusItem);
         menu.Items.Add(_healthItem);
         menu.Items.Add(_diagCopyItem);
@@ -446,6 +465,8 @@ public sealed class TrayContext : ApplicationContext
             Visible = true,
             ContextMenuStrip = menu
         };
+        // 点击气泡：仅当当前气泡是验证码气泡时复制（规范 §5.2：气球通知没有内嵌按钮）
+        _icon.BalloonTipClicked += (_, _) => OnBalloonClicked();
 
         _discovery.Changed += OnPhoneChanged;
         _discovery.Start();
@@ -1049,6 +1070,26 @@ public sealed class TrayContext : ApplicationContext
             // 导致「队列已空但屏幕无字」时无法判断是没取到还是取了没注入（2026-11-28 补）。
             Log($"[取帧] id={clip.Id} realtime={clip.Realtime} enter={clip.Enter}"
                 + $" fileDeliver={clip.FileDeliver} len={clip.Text.Length} target=[{target}]");
+            // 投递方式优先：手机端逐条下发的 clipboard 模式只写电脑剪贴板，绝不注入任何窗口。
+            // 此前实时差分分支先于 clip.Mode 判断执行，同网时轮询先取到帧后把验证码敲进了前台
+            // 输入框、剪贴板却没写入（2026-12-15 真机 PoC 实测）；这里提前统一处理，与中继路径
+            // ApplyRelayClip 的 clipboard 分支语义保持一致。
+            if (clip.Mode == AppSettings.ClipModeClipboard && clip.Text.Length > 0)
+            {
+                Clipboard.SetDataObject(clip.Text, true);
+                Log($"[推送帧] 已写入电脑剪贴板（轮询）id={clip.Id} len={clip.Text.Length} mode=clipboard");
+                var verificationCode = VerificationCode.Extract(clip.Text);
+                if (verificationCode is not null)
+                {
+                    NotifyVerificationCode(verificationCode);
+                }
+                else
+                {
+                    Notify("文字已复制到剪贴板", "可直接 Ctrl+V 粘贴到任意位置");
+                }
+                await _phone.AckClipAsync(phone, clip.Id);
+                return;
+            }
             // 实时同步输入：手机端每次打字停顿都推一条「当前完整文本」，
             // 这里与「电脑端已注入的文本」做差分，只补差异部分（含退格删除），
             // 避免每次整段重打导致重复堆叠。纯回车/文件投递仍走下面的常规分支。
@@ -1427,9 +1468,41 @@ public sealed class TrayContext : ApplicationContext
             _ = DeliverRelayFilesAsync(c);
             return;
         }
+        // 手机端每条文字帧自带投递方式（clip.Mode）：clipboard 模式一律只写电脑剪贴板，
+        // 不注入任何焦点窗口。此前中继路径忽略了 Mode，clipboard 模式的验证码会被
+        // 实时差分敲进前台输入框（2026-12-15 真机 PoC 实测，与轮询路径语义不一致）。
+        if (c.Text.Length > 0 && c.Mode == AppSettings.ClipModeClipboard)
+        {
+            if (!MarkClipApplied(c.Id))
+            {
+                return;
+            }
+            Clipboard.SetDataObject(c.Text, true);
+            Log($"[推送帧] 已写入电脑剪贴板 id={c.Id} len={c.Text.Length} mode=clipboard");
+            var verificationCode = VerificationCode.Extract(c.Text);
+            if (verificationCode is not null)
+            {
+                NotifyVerificationCode(verificationCode);
+            }
+            else
+            {
+                Notify("文字已复制到剪贴板", "可直接 Ctrl+V 粘贴到任意位置");
+            }
+            return;
+        }
         if (!TextInjector.IsSupported || !_settings.IsClipInjectMode)
         {
-            MarkClipApplied(c.Id); // 仅剪贴板模式：不在焦点输入框注入，登记以免轮询重复处理
+            // 本机设为「仅剪贴板」：不在焦点输入框注入，但仍要写入剪贴板并登记已处理
+            if (!MarkClipApplied(c.Id))
+            {
+                return;
+            }
+            if (c.Text.Length > 0)
+            {
+                Clipboard.SetDataObject(c.Text, true);
+                Notify("文字已复制到剪贴板", "可直接 Ctrl+V 粘贴到任意位置");
+                Log($"[推送帧] 已写入电脑剪贴板（本机设置）id={c.Id} len={c.Text.Length}");
+            }
             return;
         }
         if (!MarkClipApplied(c.Id))
@@ -3483,8 +3556,99 @@ public sealed class TrayContext : ApplicationContext
         }
     }
 
+    /// <summary>
+    /// 收到含验证码的文字并已写入电脑剪贴板后调用：更新菜单兜底行并（60 秒内同码只推一次）
+    /// 弹「收到验证码」气泡。所有 UI 操作切回托盘线程执行。
+    /// </summary>
+    private void NotifyVerificationCode(string code)
+    {
+        try
+        {
+            var ctx = SynchronizationContext.Current ?? _uiContext;
+            if (ctx is null)
+            {
+                Log("[验证码] 无 UI 上下文，跳过气泡推送");
+                return;
+            }
+            ctx.Post(_ => HandleVerificationCode(code), null);
+        }
+        catch (Exception ex)
+        {
+            Log($"[验证码] 排队气泡失败：{ex.GetType().Name}");
+        }
+    }
+
+    /// <summary>UI 线程：同码 60 秒节流、刷新菜单兜底行、弹可点击的「收到验证码」气泡</summary>
+    private void HandleVerificationCode(string code)
+    {
+        var now = DateTime.UtcNow;
+        if (code == _lastCodeNotified && (now - _lastCodeNotifiedUtc).TotalSeconds < 60)
+        {
+            return;
+        }
+        _lastCodeNotified = code;
+        _lastCodeNotifiedUtc = now;
+        _lastCode = code;
+        _lastCodeItem.Text = $"验证码 {code}（点击复制）";
+        _lastCodeItem.Visible = true;
+        _lastCodeSeparator.Visible = true;
+        // 只记录长度，不把验证码写进日志（规范 §6 隐私边界）
+        Log($"[验证码] 已弹气泡 len={code.Length}");
+        NotifyCode(code);
+    }
+
+    /// <summary>UI 线程：弹「收到验证码」气泡并登记点击动作为复制该验证码</summary>
+    private void NotifyCode(string code)
+    {
+        Notify("收到验证码", $"{code} 来自手机贴传 · 点击本气泡复制到剪贴板");
+        // 须在 Notify 之后设置：普通 Notify 会清空点击动作
+        _balloonActionCode = code;
+    }
+
+    /// <summary>UI 线程：点击托盘气泡。只有验证码气泡才响应；写剪贴板后弹「已复制」确认气泡</summary>
+    private void OnBalloonClicked()
+    {
+        var code = _balloonActionCode;
+        if (string.IsNullOrEmpty(code))
+        {
+            return;
+        }
+        try
+        {
+            Clipboard.SetDataObject(code, true);
+            Notify("已复制", $"{code} 已复制，可直接粘贴");
+            Log("[验证码] 点击气泡已复制到剪贴板");
+        }
+        catch (Exception ex)
+        {
+            Notify("复制失败", "请打开贴传托盘菜单手动复制");
+            Log($"[验证码] 气泡复制失败：{ex.GetType().Name}");
+        }
+    }
+
+    /// <summary>UI 线程：右键菜单「验证码 xxx（点击复制）」兜底入口</summary>
+    private void CopyLastCode()
+    {
+        if (_lastCode.Length == 0)
+        {
+            return;
+        }
+        try
+        {
+            Clipboard.SetDataObject(_lastCode, true);
+            Notify("已复制", $"{_lastCode} 已复制，可直接粘贴");
+            Log("[验证码] 菜单已复制到剪贴板");
+        }
+        catch (Exception ex)
+        {
+            Notify("复制失败", "剪贴板被占用，请稍后重试");
+            Log($"[验证码] 菜单复制失败：{ex.GetType().Name}");
+        }
+    }
+
     private void Notify(string title, string text)
     {
+        _balloonActionCode = string.Empty; // 普通气泡不响应点击（验证码气泡在 NotifyCode 里单独登记）
         try
         {
             _icon.BalloonTipTitle = title;
