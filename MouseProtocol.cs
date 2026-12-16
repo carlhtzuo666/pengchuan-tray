@@ -41,6 +41,16 @@ internal static class MouseProtocol
     /// </summary>
     public const string KindClip = "clip";
 
+    // ---- 电脑剪贴板自动同步帧（电脑 → 手机，2026-12-16 新增）----
+    /// <summary>
+    /// 电脑剪贴板自动同步（电脑 → 手机）：电脑端复制文字后，若手机未发现走局域网
+    /// POST /api/clipsync，发现不到则经中继下发本帧。手机按 syncId 去重，
+    /// 只保留最近 100KB 内的文本；单帧 UTF-8 序列化后不得超过中继 8192 字节上限。
+    /// 字段：syncId（长整型单调递增）、text（剪贴板原文）、pcName（电脑名）、ts（毫秒时间戳）。
+    /// 手机端镜像常量：LanPorts.ets（RELAY_KIND_PCSYNC = 'pcsync'）。
+    /// </summary>
+    public const string KindPcSync = "pcsync";
+
     // ---- 演示遥控帧（手机 → 电脑，2026-11-30 新增）----
     /// <summary>
     /// 演示遥控：手机当作 PPT 遥控器，中继转发一个语义键名给电脑，电脑转成真实按键。

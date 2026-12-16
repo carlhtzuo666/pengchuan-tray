@@ -282,6 +282,31 @@ public sealed class PhoneClient : IDisposable
     }
 
     /// <summary>
+    /// 把电脑剪贴板文字同步到手机（电脑 → 手机自动同步，2026-12-16 新增）。
+    /// 手机端路由：POST /api/clipsync?t=...&amp;id=...&amp;pc=...&amp;ts=...，请求体为纯文本 UTF-8。
+    /// id 是 syncId（长整型单调递增），供手机去重；pc 是电脑名（URL 编码后传入，空则手机端显示「电脑」）。
+    /// 返回 true=手机已接收；false=网络/服务不可用（调用方据此尝试中继兜底）。
+    /// </summary>
+    public async Task<bool> PostClipboardSyncAsync(
+        DiscoveredPhone phone, string text, long syncId, string pcName, long ts, CancellationToken ct = default)
+    {
+        try
+        {
+            var url = $"http://{phone.Host}:{phone.Port}/api/clipsync"
+                + $"?t={Uri.EscapeDataString(phone.Token)}"
+                + $"&id={syncId}&pc={Uri.EscapeDataString(pcName)}&ts={ts}";
+            using var content = new StringContent(text, System.Text.Encoding.UTF8, "text/plain");
+            using var pollCts = CreatePollCts(ct);
+            using var response = await _http.PostAsync(url, content, pollCts.Token);
+            return response.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// 快速探测手机局域网服务是否真的可用（token 是否有效、端口是否在听）。
     /// 打开浏览器前先确认，避免把用户带到一个 401/连接失败的页面。
     /// </summary>

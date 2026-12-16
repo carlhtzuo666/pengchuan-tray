@@ -493,6 +493,37 @@ public sealed class MouseRelayClient : IDisposable
         return new RelayClip(id, text, enter, mode, fileDeliver, names.ToArray(), realtime, fileIds.ToArray());
     }
 
+    /// <summary>
+    /// 经中继下发一帧电脑剪贴板同步（电脑 → 手机，2026-12-16 新增）。
+    /// 中继单帧上限 8192 字节（含 JSON 包装），这里按 UTF-8 序列化结果预判，
+    /// 超出上限直接返回 false，调用方按失败处理（弹 60 秒节流的失败提示），
+    /// 绝不把必然被中继拒绝的大帧发出去。返回 true 只代表已交给发送队列，
+    /// 不代表手机最终收到（中继无应用层确认）；调用方按成功记录去重即可。
+    /// </summary>
+    public bool SendPcSync(long syncId, string text, string pcName, long ts)
+    {
+        if (!IsConnected || string.IsNullOrEmpty(text))
+        {
+            return false;
+        }
+        var frame = new
+        {
+            kind = MouseProtocol.KindPcSync,
+            syncId,
+            text,
+            pcName = string.IsNullOrWhiteSpace(pcName) ? "电脑" : pcName,
+            ts
+        };
+        var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(frame));
+        if (bytes.Length > 8000)
+        {
+            _log($"[剪贴板] 文本过长，无法经中继发送 bytes={bytes.Length}（上限 8000）");
+            return false;
+        }
+        _ = SendAsync(frame);
+        return true;
+    }
+
     private async Task SendAsync(object frame)    {
         // 发送互斥：WebSocket 不允许并发 Send
         lock (this)

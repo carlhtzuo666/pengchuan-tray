@@ -145,6 +145,18 @@ public sealed class TrayContext : ApplicationContext
     /// 房间号没有就不启动（首次生成 PcQrId 后由 EnsureQrId 触发）。
     /// </summary>
     private MouseRelayClient? _relay;
+    /// <summary>电脑 → 手机剪贴板自动同步的监听器（UI 线程创建/释放）</summary>
+    private ClipboardMonitor? _clipboardMonitor;
+    /// <summary>保护手机→电脑剪贴板写入的「回环抑制」登记（网络线程不回写）</summary>
+    private readonly object _clipboardSyncLock = new();
+    /// <summary>本进程刚为手机→电脑写入的剪贴板文本；监听器读到相同文本时跳过不上行同步</summary>
+    private string _pendingPhoneClipboardText = string.Empty;
+    /// <summary>上一次观察到的电脑剪贴板文本，用于过滤同一次复制的重复 WM_CLIPBOARDUPDATE</summary>
+    private string? _lastObservedClipboardText;
+    /// <summary>电脑 → 手机同步失败气泡的 60 秒节流时间（UTC）</summary>
+    private DateTime _clipSyncFailNoticeAtUtc = DateTime.MinValue;
+    /// <summary>剪贴板同步帧的单调递增 id（毫秒基准，同毫秒自增）</summary>
+    private long _lastClipboardSyncId;
     /// <summary>
     /// UI 线程封送：中继回调在后台线程，改 _ticker 必须回 UI 线程。
     /// 注意：TrayContext 在 Application.Run 之前构造，此时 SynchronizationContext.Current 为 null，
@@ -485,6 +497,8 @@ public sealed class TrayContext : ApplicationContext
         }
         // 跨网鼠标中继：房间号 = 本机 PcQrId（手机扫同码入同一房间）
         StartRelay();
+        // 电脑 → 手机剪贴板自动同步：消息驱动的剪贴板监听（非轮询）
+        StartClipboardSyncMonitor();
         // 右键「发送到手机」的投递通道（2026-11-26）：
         // 外部信使进程（--send）把文件路径经命名管道交给我们，由本进程负责上传。
         // 本进程已持有发现结果与 HTTP 客户端，因此不必重复发现、也不会抢组播端口。
@@ -1076,7 +1090,7 @@ public sealed class TrayContext : ApplicationContext
             // ApplyRelayClip 的 clipboard 分支语义保持一致。
             if (clip.Mode == AppSettings.ClipModeClipboard && clip.Text.Length > 0)
             {
-                Clipboard.SetDataObject(clip.Text, true);
+                SetClipboardFromPhone(clip.Text);
                 Log($"[推送帧] 已写入电脑剪贴板（轮询）id={clip.Id} len={clip.Text.Length} mode=clipboard");
                 var verificationCode = VerificationCode.Extract(clip.Text);
                 if (verificationCode is not null)
@@ -1120,7 +1134,7 @@ public sealed class TrayContext : ApplicationContext
             }
             else
             {
-                Clipboard.SetDataObject(clip.Text, true);
+                SetClipboardFromPhone(clip.Text);
                 // 投递方式以「手机端下拉框」为准（每条消息自带 mode）；
                 // 旧版手机不下发时回退到本地默认设置，保证兼容。
                 var inject = clip.Mode.Length > 0
@@ -1477,7 +1491,7 @@ public sealed class TrayContext : ApplicationContext
             {
                 return;
             }
-            Clipboard.SetDataObject(c.Text, true);
+            SetClipboardFromPhone(c.Text);
             Log($"[推送帧] 已写入电脑剪贴板 id={c.Id} len={c.Text.Length} mode=clipboard");
             var verificationCode = VerificationCode.Extract(c.Text);
             if (verificationCode is not null)
@@ -1499,7 +1513,7 @@ public sealed class TrayContext : ApplicationContext
             }
             if (c.Text.Length > 0)
             {
-                Clipboard.SetDataObject(c.Text, true);
+                SetClipboardFromPhone(c.Text);
                 Notify("文字已复制到剪贴板", "可直接 Ctrl+V 粘贴到任意位置");
                 Log($"[推送帧] 已写入电脑剪贴板（本机设置）id={c.Id} len={c.Text.Length}");
             }
@@ -2878,6 +2892,183 @@ public sealed class TrayContext : ApplicationContext
         }
     }
 
+    // ===== 电脑 → 手机剪贴板自动同步（2026-12-16 新增）=====
+
+    /// <summary>
+    /// 开始监听 Windows 剪贴板变化（AddClipboardFormatListener 消息驱动，空闲零开销）。
+    /// 启动时把当前已有内容记为「已观察」，避免托盘刚启动就把用户旧剪贴板推给手机。
+    /// </summary>
+    private void StartClipboardSyncMonitor()
+    {
+        try
+        {
+            // 启动前先看当前剪贴板，只作为去重基线，不发送
+            try
+            {
+                _lastObservedClipboardText = Clipboard.ContainsText() ? Clipboard.GetText() : string.Empty;
+            }
+            catch
+            {
+                // 剪贴板被占用时放弃基线，首条变化照常发送
+                _lastObservedClipboardText = null;
+            }
+            _clipboardMonitor = new ClipboardMonitor();
+            _clipboardMonitor.ClipboardChanged += OnClipboardChanged;
+            Log(_clipboardMonitor.IsListening
+                ? "[剪贴板] 已监听电脑剪贴板变化（电脑 → 手机自动同步）"
+                : "[剪贴板] 注册 WM_CLIPBOARDUPDATE 监听失败，电脑 → 手机自动同步不可用");
+        }
+        catch (Exception ex)
+        {
+            Log($"[剪贴板] 启动监听失败：{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 系统剪贴板变化回调（UI 线程）：过滤本进程写入的回环与重复消息后，
+    /// 把新文本交给后台任务发送——优先局域网 /api/clipsync，失败再走中继 pcsync 帧。
+    /// 绝不在本回调里同步等待网络，避免阻塞消息泵（历史事故已证明会拖垮整条链路）。
+    /// </summary>
+    private void OnClipboardChanged()
+    {
+        if (_exiting)
+        {
+            return;
+        }
+        string text;
+        try
+        {
+            if (!Clipboard.ContainsText())
+            {
+                return; // 图片/文件等非文本不参与本功能
+            }
+            text = Clipboard.GetText();
+        }
+        catch
+        {
+            // 剪贴板被占用读取失败：本次忽略，等下一次变化
+            return;
+        }
+        if (text.Length == 0)
+        {
+            return;
+        }
+        lock (_clipboardSyncLock)
+        {
+            var suppressed = _pendingPhoneClipboardText;
+            // 无论本次变化是否来自本进程的手机→电脑写入，都消费掉登记：
+            // 若内容不同，说明随后发生了新的系统复制，不能留下旧标记误伤以后的事件
+            _pendingPhoneClipboardText = string.Empty;
+            if (suppressed.Length > 0 && text == suppressed)
+            {
+                // 手机→电脑写入回环：不同步回手机，也不更新基线
+                return;
+            }
+        }
+        if (text == _lastObservedClipboardText)
+        {
+            // 同一次复制可能触发多条消息，文本未变不重复同步
+            return;
+        }
+        _lastObservedClipboardText = text;
+        var byteCount = System.Text.Encoding.UTF8.GetByteCount(text);
+        if (byteCount > 100 * 1024)
+        {
+            Log($"[剪贴板] 文本超过 100KB，不同步 len={text.Length} bytes={byteCount}");
+            return;
+        }
+        var syncId = NextClipboardSyncId();
+        var ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var pcName = Environment.MachineName;
+        if (string.IsNullOrWhiteSpace(pcName))
+        {
+            pcName = "电脑";
+        }
+        var phone = ResolvePhone();
+        _ = Task.Run(async () =>
+        {
+            var lanOk = false;
+            if (phone is not null)
+            {
+                lanOk = await _phone.PostClipboardSyncAsync(phone, text, syncId, pcName, ts).ConfigureAwait(false);
+            }
+            var relayOk = false;
+            if (!lanOk)
+            {
+                relayOk = _relay?.SendPcSync(syncId, text, pcName, ts) == true;
+            }
+            if (lanOk || relayOk)
+            {
+                // 只记长度与 id，不把剪贴板正文写进日志（隐私边界）
+                Log($"[剪贴板] 已同步到手机 id={syncId} len={text.Length} 通道={(lanOk ? "lan" : "relay")}");
+            }
+            else
+            {
+                Log($"[剪贴板] 同步到手机失败 id={syncId} len={text.Length} bytes={byteCount}");
+                NotifyClipboardSyncFailureThrottled();
+            }
+        });
+    }
+
+    /// <summary>
+    /// 手机→电脑写入剪贴板前调用：先登记文本，让监听器把随后的 WM_CLIPBOARDUPDATE
+    /// 识别为回环并跳过上行同步，避免「收到手机文字又立刻传回手机」的乒乓。
+    /// </summary>
+    private void SetClipboardFromPhone(string text)
+    {
+        lock (_clipboardSyncLock)
+        {
+            _pendingPhoneClipboardText = text;
+        }
+        try
+        {
+            Clipboard.SetDataObject(text, true);
+        }
+        catch
+        {
+            // 写入失败时清掉登记，避免留下无效抑制标记
+            lock (_clipboardSyncLock)
+            {
+                if (_pendingPhoneClipboardText == text)
+                {
+                    _pendingPhoneClipboardText = string.Empty;
+                }
+            }
+            throw;
+        }
+    }
+
+    /// <summary>生成单调递增的剪贴板同步 id（毫秒时间戳基准，同毫秒内 +1）</summary>
+    private long NextClipboardSyncId()
+    {
+        var id = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (id <= _lastClipboardSyncId)
+        {
+            id = _lastClipboardSyncId + 1;
+        }
+        _lastClipboardSyncId = id;
+        return id;
+    }
+
+    /// <summary>
+    /// 剪贴板同步失败气泡：60 秒内只弹一次（UI 规范 §2.4），文案固定；
+    /// 经 RunOnUi 回到托盘线程，避免后台线程直接操作 NotifyIcon 抛跨线程异常。
+    /// </summary>
+    private void NotifyClipboardSyncFailureThrottled()
+    {
+        RunOnUi(() =>
+        {
+            var now = DateTime.UtcNow;
+            if ((now - _clipSyncFailNoticeAtUtc).TotalSeconds < 60)
+            {
+                return;
+            }
+            _clipSyncFailNoticeAtUtc = now;
+            Log("[剪贴板] 弹出同步失败提示（60 秒节流）");
+            Notify("同步失败", "同步到手机失败，请确认手机贴传已打开");
+        });
+    }
+
     /// <summary>上次云端会合 URL（避免手机续期会合时反复打开浏览器）</summary>
     private string? _lastQrUrl;
 
@@ -3714,6 +3905,8 @@ public sealed class TrayContext : ApplicationContext
         }
         _discovery.Dispose();
         StopLocalSend(); // 先关 LocalSend 端口，再放其它资源
+        _clipboardMonitor?.Dispose();
+        _clipboardMonitor = null;
         _relay?.Dispose();
         _phone.Dispose();
         _icon.Visible = false;
