@@ -19,6 +19,44 @@ internal static class MouseProtocol
     /// <summary>仅同步触控板开关状态</summary>
     public const string KindActive = "active";
 
+    // ---- 遥控指令帧（手机 → 电脑，2026-12-16 新增）----
+    /// <summary>
+    /// 手机「遥控电脑」页发出的统一指令帧：一根 kind=remote，act 区分动作
+    /// （move/click/right/scroll/key/text/active）。字段：seq、ts、dx、dy、clicks、scroll、
+    /// text、key、mods、active、sig（对配对密钥做 HMAC-SHA256）。
+    /// 为什么不再为每种动作各起一种 kind：语义键名 + 动作名集中在同一帧里，
+    /// 中继一端只多一个 kind 分支，后续加动作不改路由；旧触控板 move/click/active 保持原样兼容。
+    /// 手机端镜像：LanPorts.ets 的 RELAY_KIND_REMOTE 与 REMOTE_ACT_*。
+    /// </summary>
+    public const string KindRemote = "remote";
+    public const string RemoteActMove = "move";
+    public const string RemoteActClick = "click";
+    public const string RemoteActRight = "right";
+    public const string RemoteActScroll = "scroll";
+    public const string RemoteActKey = "key";
+    public const string RemoteActText = "text";
+    public const string RemoteActActive = "active";
+    /// <summary>长按拖动：按下左键不松开（随后由 move 帧移动光标，最后由 up 松开）</summary>
+    public const string RemoteActDown = "down";
+    /// <summary>长按拖动：松开左键</summary>
+    public const string RemoteActUp = "up";
+    /// <summary>手机查询电脑当前遥控状态（仅查询、不执行任何本机动作，用于遥控页状态机）</summary>
+    public const string RemoteActPing = "ping";
+
+    // ---- 遥控状态回执帧（电脑 → 手机，2026-12-16 新增）----
+    /// <summary>
+    /// 电脑回给手机遥控页的状态：字段 state（ok/off/unpaired）、pcName、ts。
+    /// 为什么不复用 pref：pref 管的是局域网/中继通道选择，与遥控开关状态无关。
+    /// 手机端镜像：RemoteProtocol.ets 的 RELAY_KIND_REMOTE_STATE 与 REMOTE_STATE_*。
+    /// </summary>
+    public const string KindRemoteState = "remote_state";
+    /// <summary>遥控已开启且已生成配对密钥</summary>
+    public const string RemoteStateOk = "ok";
+    /// <summary>托盘未开启「允许手机遥控这台电脑」</summary>
+    public const string RemoteStateOff = "off";
+    /// <summary>遥控已开启但还没有配对密钥（正常不会出现，防御性返回）</summary>
+    public const string RemoteStateUnpaired = "unpaired";
+
     // ---- 中继控制帧 ----
     /// <summary>通道偏好（电脑 → 手机：lan/relay）</summary>
     public const string KindPref = "pref";

@@ -3,6 +3,7 @@ using System.Linq;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
+using System.Security.Cryptography;
 using Microsoft.Win32;
 using QRCoder;
 
@@ -280,6 +281,19 @@ public sealed class TrayContext : ApplicationContext
     private string _lastTypedText = string.Empty;
     /** 实时同步菜单项（勾选状态反映 _settings.RealtimeSync） */
     private readonly ToolStripMenuItem _realtimeItem;
+    private readonly ToolStripMenuItem _remoteItem;
+    /// <summary>托盘顶部「手机遥控：已连接」状态行（仅有已验签遥控心跳时显示）</summary>
+    private readonly ToolStripMenuItem _remoteConnItem;
+    /// <summary>「断开手机遥控」项：点击即关闭遥控开关并停止注入</summary>
+    private readonly ToolStripMenuItem _remoteDisconnectItem;
+    /// <summary>上次收到已验签遥控心跳的时间（UTC），用于连接状态判定与气泡节流</summary>
+    private DateTime _remoteLastSeenUtc = DateTime.MinValue;
+    /// <summary>遥控拖拽是否处于按下未松开状态（断开时需主动补一次左键抬起，防止卡住左键）</summary>
+    private bool _remoteDragDown;
+    private DateTime _lastRemoteConnectNoticeUtc = DateTime.MinValue;
+    private DateTime _lastRemoteDisconnectNoticeUtc = DateTime.MinValue;
+    /// <summary>遥控状态行/断开项当前是否已显示（菜单未弹出时 ToolStripMenuItem.Visible 恒读 false，不能拿来比较）</summary>
+    private bool _remoteMenuShown;
     /// <summary>「云端文件到达时自动打开取件页」开关项（2026-12-01，默认开）</summary>
     private readonly ToolStripMenuItem _autoOpenCloudItem;
 
@@ -393,6 +407,21 @@ public sealed class TrayContext : ApplicationContext
         {
             Checked = _settings.RealtimeSync
         };
+        // 手机遥控（2026-12-16）：默认关闭；开启后才接受带签名的中继遥控帧
+        _remoteItem = new ToolStripMenuItem("允许手机遥控这台电脑", null, (_, _) => ToggleRemoteControl())
+        {
+            Checked = _settings.RemoteControlEnabled
+        };
+        // 托盘端连接状态与一键断开（UI 规范 §4.3）：手机遥控页每 1.5 秒发验签心跳，
+        // 5 秒内收到过心跳即视为已连接；设备名暂用「手机」（中继遥控帧不携带机型）。
+        _remoteConnItem = new ToolStripMenuItem("手机遥控：已连接 手机") { Enabled = false, Visible = false };
+        _remoteDisconnectItem = new ToolStripMenuItem("断开手机遥控", null, (_, _) =>
+        {
+            if (_settings.RemoteControlEnabled)
+            {
+                ToggleRemoteControl();
+            }
+        }) { Visible = false };
         // 云端文件到达自动打开取件页（2026-12-01，默认开）：手机云端上传成功后托盘自动开浏览器
         _autoOpenCloudItem = new ToolStripMenuItem("云端文件到达时自动打开取件页", null, (_, _) => ToggleAutoOpenCloud())
         {
@@ -421,6 +450,8 @@ public sealed class TrayContext : ApplicationContext
         _lastCodeSeparator = new ToolStripSeparator();
         _lastCodeSeparator.Visible = false;
         var menu = new ContextMenuStrip();
+        menu.Items.Add(_remoteConnItem);
+        menu.Items.Add(_remoteDisconnectItem);
         menu.Items.Add(_lastCodeItem);
         menu.Items.Add(_lastCodeSeparator);
         menu.Items.Add(_statusItem);
@@ -447,7 +478,7 @@ public sealed class TrayContext : ApplicationContext
         menu.Items.Add(_autoOpenItem);
         menu.Items.Add(_autoDownloadItem);
         menu.Items.Add(_autoClipItem);
-        menu.Items.Add(_realtimeItem);
+        menu.Items.Add(_remoteItem);
         menu.Items.Add(_autoOpenCloudItem);
         menu.Items.Add(_startupItem);
         menu.Items.Add(_shellItem);
@@ -543,6 +574,7 @@ public sealed class TrayContext : ApplicationContext
                     + $" 实时={_settings.RealtimeSync} 中继下行={RelayDownlinkText()}");
             }
             RefreshStatus();
+            RefreshRemoteMenu();
             _ = CheckQrOfferAsync();
             // 持续轮询发件箱：只靠「发现手机」那一次下载会漏掉真正的主流程——
             // 用户碰完标签才去选文件，那时发件箱还是空的，之后就永远不下。
@@ -2066,7 +2098,9 @@ public sealed class TrayContext : ApplicationContext
         _mousePolling = true;
         try
         {
-            var cmd = await _phone.GetMouseCommandAsync(phone);
+            // 同网带令牌轮询时顺带下发配对密钥与房间号（仅开启遥控时）；密钥绝不写日志
+            var pairKey = _settings.RemoteControlEnabled ? _settings.RemoteControlKey : null;
+            var cmd = await _phone.GetMouseCommandAsync(phone, default, pairKey, _settings.PcQrId);
             if (cmd is null)
             {
                 return;
@@ -2092,6 +2126,50 @@ public sealed class TrayContext : ApplicationContext
     /// </summary>
     private void ExecuteMouseCommand(RemoteMouse cmd)
     {
+        if (cmd.Kind == MouseProtocol.KindRemote)
+        {
+            // 局域网直连帧（未经过中继验签）必须在这里补验签：电脑端需已开启遥控，且用配对密钥校验
+            // 序号/时间窗/HMAC/防重放；未授权客户端伪造的 LAN remote 帧一律丢弃（2026-12-17）。
+            if (!cmd.Verified)
+            {
+                if (!_settings.RemoteControlEnabled)
+                {
+                    Log("[遥控] 电脑未开启遥控，丢弃局域网 remote 帧");
+                    return;
+                }
+                if (!RemoteInput.VerifyLan(cmd, _settings.RemoteControlKey, out var reason))
+                {
+                    Log($"[遥控] 局域网 remote 帧验签失败，丢弃（{reason}）");
+                    return;
+                }
+                // 局域网帧没有中继回执：收到已验签遥控帧即刷新「遥控页在线」时间，供菜单状态/断开通知使用
+                _remoteLastSeenUtc = DateTime.UtcNow;
+            }
+            var actOk = RemoteInput.Execute(cmd);
+            // 记录拖拽按下状态：中继断开/关闭开关时若仍按下，需要补发左键抬起
+            if (cmd.Act == MouseProtocol.RemoteActDown)
+            {
+                _remoteDragDown = true;
+            }
+            else if (cmd.Act == MouseProtocol.RemoteActUp)
+            {
+                _remoteDragDown = false;
+            }
+            // 时延采样（PLAN 实测用）：只记离散动作，移动帧高频不刷屏；口径为手机发帧时间戳→托盘收到
+            // 并准备注入，含双端时钟差；通道区分中继（已由中继验签）与局域网（本函数验签）。
+            if (cmd.Act != MouseProtocol.RemoteActMove && cmd.Ts > 0)
+            {
+                var channelTag = cmd.Verified ? "中继" : "局域网";
+                Log($"[遥控] 时延 act={cmd.Act} lagMs={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - cmd.Ts} 通道={channelTag}");
+            }
+            Log($"[遥控] act={cmd.Act} dx={cmd.Dx} dy={cmd.Dy} scroll={cmd.Scroll} key={cmd.Key} "
+                + $"mods={cmd.Mods} len={(cmd.Text ?? string.Empty).Length} ok={actOk} active={cmd.Active} 通道={(cmd.Verified ? "中继" : "局域网")}");
+            if (cmd.Active != _mouseActive)
+            {
+                SetMouseActive(cmd.Active);
+            }
+            return;
+        }
         var channel = (_relay?.IsConnected == true && _discovery.Current is null) ? "中继" : "局域网";
         var moved = true;
         var clicked = true;
@@ -2131,6 +2209,18 @@ public sealed class TrayContext : ApplicationContext
         _settings.Save();
     }
 
+    /// <summary>当前遥控状态码：未开启=off，已开启但无密钥=unpaired，可遥控=ok</summary>
+    private string CurrentRemoteState()
+    {
+        if (!_settings.RemoteControlEnabled)
+        {
+            return MouseProtocol.RemoteStateOff;
+        }
+        return string.IsNullOrEmpty(_settings.RemoteControlKey)
+            ? MouseProtocol.RemoteStateUnpaired
+            : MouseProtocol.RemoteStateOk;
+    }
+
     /// <summary>
     /// 切换「实时同步输入（边打边传）」。
     /// 打开后：手机端打字停顿约 300ms 自动推送；电脑端轮询提速到 500ms，
@@ -2149,6 +2239,106 @@ public sealed class TrayContext : ApplicationContext
         Notify(_settings.RealtimeSync ? "已开启实时同步输入" : "已关闭实时同步输入",
             _settings.RealtimeSync ? "手机打字会实时出现在电脑当前输入框" : "恢复为点「发送」才传");
         Log($"实时同步输入 -> {_settings.RealtimeSync} 轮询={_ticker.Interval}ms");
+    }
+
+    /// <summary>
+    /// 切换「允许手机遥控这台电脑」（2026-12-16 P0，默认关闭）。
+    /// 开启：生成 64 位 hex 配对密钥并立即快轮询一次，让同网手机尽快经 rk 参数拿到密钥；
+    /// 关闭：清空密钥，遥控页帧一律拒绝；旧触控板中继通道恢复历史行为（房间号即凭据）。
+    /// </summary>
+    private void ToggleRemoteControl()
+    {
+        var wasConnected = IsRemoteConnected();
+        _settings.RemoteControlEnabled = !_settings.RemoteControlEnabled;
+        _settings.RemoteControlKey = _settings.RemoteControlEnabled
+            ? Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant()
+            : string.Empty;
+        _settings.Save();
+        if (_relay is not null)
+        {
+            _relay.RequireAuthForLegacy = _settings.RemoteControlEnabled;
+        }
+        _remoteItem.Checked = _settings.RemoteControlEnabled;
+        // 立刻推一帧状态，已打开遥控页的手机会在下一个心跳周期前看到开关变化
+        _relay?.SendRemoteState(CurrentRemoteState(),
+            _settings.RemoteControlEnabled ? Environment.MachineName : string.Empty);
+        if (_settings.RemoteControlEnabled)
+        {
+            _remoteLastSeenUtc = DateTime.MinValue;
+            Notify("已允许手机遥控这台电脑", "手机打开「遥控电脑」即可使用；跨网前需先在同一 Wi-Fi 下配对一次");
+            Log("[遥控] 已开启 遥控页=允许 配对密钥=已生成");
+            _ = PollMouseAsync();
+        }
+        else
+        {
+            _remoteLastSeenUtc = DateTime.MinValue;
+            ReleaseRemoteDrag();
+            RefreshRemoteMenu();
+            if (wasConnected)
+            {
+                NotifyRemoteDisconnected();
+            }
+            else
+            {
+                Notify("已关闭手机的遥控权限", "来自中继的遥控与触控板指令都会被拒绝");
+            }
+            Log("[遥控] 已关闭");
+        }
+    }
+
+    /// <summary>当前是否已连接手机遥控页（开关开启且 5 秒内收到过已验签心跳）</summary>
+    private bool IsRemoteConnected()
+        => _settings.RemoteControlEnabled && (DateTime.UtcNow - _remoteLastSeenUtc).TotalSeconds <= 5;
+
+    /// <summary>断开或关闭遥控时释放挂起的左键，避免拖拽中途断连导致电脑端左键卡死</summary>
+    private void ReleaseRemoteDrag()
+    {
+        if (!_remoteDragDown)
+        {
+            return;
+        }
+        _remoteDragDown = false;
+        var ok = TextInjector.LeftUp();
+        Log($"[遥控] 断开时释放挂起的左键 ok={ok}");
+    }
+
+    /// <summary>UI 线程：刷新顶部「手机遥控：已连接」状态行与「断开手机遥控」项，并在连接/断开时弹气泡（60 秒节流）</summary>
+    private void RefreshRemoteMenu()
+    {
+        var connected = IsRemoteConnected();
+        if (_remoteMenuShown == connected)
+        {
+            return;
+        }
+        _remoteMenuShown = connected;
+        _remoteConnItem.Visible = connected;
+        _remoteDisconnectItem.Visible = connected;
+        if (connected)
+        {
+            Log("[遥控] 手机遥控页已连接");
+            if ((DateTime.UtcNow - _lastRemoteConnectNoticeUtc).TotalSeconds >= 60)
+            {
+                _lastRemoteConnectNoticeUtc = DateTime.UtcNow;
+                Notify("手机已连接遥控", "手机正在遥控这台电脑；可在手机或托盘随时断开。");
+            }
+        }
+        else
+        {
+            ReleaseRemoteDrag();
+            Log("[遥控] 手机遥控页已断开");
+            NotifyRemoteDisconnected();
+        }
+    }
+
+    /// <summary>UI 线程：手机遥控断开气泡，60 秒内只提示一次</summary>
+    private void NotifyRemoteDisconnected()
+    {
+        if ((DateTime.UtcNow - _lastRemoteDisconnectNoticeUtc).TotalSeconds < 60)
+        {
+            return;
+        }
+        _lastRemoteDisconnectNoticeUtc = DateTime.UtcNow;
+        Notify("手机遥控已断开", "电脑端已停止接受遥控指令。");
     }
 
 
@@ -2822,6 +3012,16 @@ public sealed class TrayContext : ApplicationContext
                     }
                 });
             }, Log);
+            // 中继注入帧验签（2026-12-16）：关闭遥控或密钥为空时一律拒绝
+            _relay.VerifyRemote = root => RemoteInput.VerifyFrame(
+                root, _settings.RemoteControlEnabled ? _settings.RemoteControlKey : string.Empty, out _);
+            // 遥控开关开启后旧触控板帧也必须带配对密钥签名；关闭时保留历史行为
+            _relay.RequireAuthForLegacy = _settings.RemoteControlEnabled;
+            // 手机遥控页心跳（ping）的状态回执（2026-12-16）：返回真实开关状态，
+            // 让手机在「未开启 / 未配对 / 已连接」之间切换而不是只靠超时。
+            _relay.RemoteStateProvider = () => (CurrentRemoteState(), Environment.MachineName);
+            // 已验签的遥控页心跳：托盘刷新连接状态行/断开菜单（后台线程写时间戳，Tick 在 UI 线程读取）
+            _relay.OnRemoteActive = () => { _remoteLastSeenUtc = DateTime.UtcNow; };
             // OnConnected / OnPhoneOnline 都用 ForcePref：这两个时机都是「新对端刚接入、
             // 还不知道当前通道偏好」，必须无条件发一次，不能被去重逻辑跳过。
             _relay.OnConnected = () => _relay?.ForcePref(_discovery.Current is not null);

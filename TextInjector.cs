@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -29,6 +30,8 @@ internal static class TextInjector
     private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
     private const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     private const uint MOUSEEVENTF_LEFTUP = 0x0004;
+    private const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+    private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
     private const uint MOUSEEVENTF_WHEEL = 0x0800;
 
     private const ushort VK_RETURN = 0x0D;
@@ -456,6 +459,105 @@ internal static class TextInjector
         return Send(
             MouseEvent(0, 0, MOUSEEVENTF_LEFTDOWN, 0),
             MouseEvent(0, 0, MOUSEEVENTF_LEFTUP, 0));
+    }
+
+    /// <summary>按下左键不松开（手机遥控页长按拖动开始，2026-12-16）</summary>
+    internal static bool LeftDown()
+    {
+        return Send(MouseEvent(0, 0, MOUSEEVENTF_LEFTDOWN, 0));
+    }
+
+    /// <summary>松开左键（手机遥控页长按拖动结束，2026-12-16）</summary>
+    internal static bool LeftUp()
+    {
+        return Send(MouseEvent(0, 0, MOUSEEVENTF_LEFTUP, 0));
+    }
+
+    /// <summary>在光标当前位置单击右键（手机遥控页新增，2026-12-16）</summary>
+    internal static bool RightClick()
+    {
+        return Send(
+            MouseEvent(0, 0, MOUSEEVENTF_RIGHTDOWN, 0),
+            MouseEvent(0, 0, MOUSEEVENTF_RIGHTUP, 0));
+    }
+
+    /// <summary>
+    /// 手机遥控：按语义键名 + 修饰键组合注入（2026-12-16）。
+    /// 语义键名与手机端约定一致，且只允许白名单内的键与修饰键；
+    /// 非法键名返回 false，绝不把任意 VK 透传给 SendInput。
+    /// </summary>
+    internal static bool PressRemoteKey(string key, string modsCsv)
+    {
+        if (!TryMapRemoteKey(key, out var vk, out var scan))
+        {
+            return false;
+        }
+        var modifiers = new List<(ushort Vk, ushort Scan)>();
+        if (!string.IsNullOrEmpty(modsCsv))
+        {
+            foreach (var raw in modsCsv.Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var mod = raw.Trim().ToLowerInvariant();
+                switch (mod)
+                {
+                    case "ctrl": modifiers.Add((0xA2, 0x1D)); break;
+                    case "shift": modifiers.Add((0xA0, 0x2A)); break;
+                    case "alt": modifiers.Add((0xA4, 0x38)); break;
+                    case "win": modifiers.Add((0x5B, 0x5B)); break;
+                    default: return false;
+                }
+            }
+        }
+        var events = new List<INPUT>();
+        foreach (var m in modifiers)
+        {
+            events.Add(KeyboardKey(m.Vk, m.Scan, false));
+        }
+        events.Add(KeyboardKey(vk, scan, false));
+        events.Add(KeyboardKey(vk, scan, true));
+        for (var i = modifiers.Count - 1; i >= 0; i--)
+        {
+            events.Add(KeyboardKey(modifiers[i].Vk, modifiers[i].Scan, true));
+        }
+        return Send(events.ToArray());
+    }
+
+    /// <summary>语义键名 → Windows 虚拟键码 + 扫描码（白名单）</summary>
+    private static bool TryMapRemoteKey(string key, out ushort vk, out ushort scan)
+    {
+        vk = 0;
+        scan = 0;
+        switch (key)
+        {
+            case "enter": vk = 0x0D; scan = 0x1C; return true;
+            case "esc": vk = 0x1B; scan = 0x01; return true;
+            case "tab": vk = 0x09; scan = 0x0F; return true;
+            case "space": vk = 0x20; scan = 0x39; return true;
+            case "backspace": vk = 0x08; scan = 0x0E; return true;
+            case "delete": vk = 0x2E; scan = 0x53; return true;
+            case "up": vk = 0x26; scan = 0x48; return true;
+            case "down": vk = 0x28; scan = 0x50; return true;
+            case "left": vk = 0x25; scan = 0x4B; return true;
+            case "right": vk = 0x27; scan = 0x4D; return true;
+            case "home": vk = 0x24; scan = 0x47; return true;
+            case "end": vk = 0x23; scan = 0x4F; return true;
+            case "pageup": vk = 0x21; scan = 0x49; return true;
+            case "pagedown": vk = 0x22; scan = 0x51; return true;
+            case "f5": vk = 0x74; scan = 0x3F; return true;
+            case "a": vk = 0x41; scan = 0x1E; return true;
+            case "c": vk = 0x43; scan = 0x2E; return true;
+            case "v": vk = 0x56; scan = 0x2F; return true;
+            case "x": vk = 0x58; scan = 0x2D; return true;
+            case "z": vk = 0x5A; scan = 0x2C; return true;
+            case "p": vk = 0x50; scan = 0x19; return true;
+            case "s": vk = 0x53; scan = 0x1F; return true;
+            case "win": vk = 0x5B; scan = 0x5B; return true;
+            // 媒体键：手机遥控页「更多」里的音量与播放控制（2026-12-16）
+            case "volumedown": vk = 0xAE; scan = 0x2E; return true;
+            case "volumeup": vk = 0xAF; scan = 0x30; return true;
+            case "playpause": vk = 0xB3; scan = 0x22; return true;
+            default: return false;
+        }
     }
 
     /// <summary>滚轮滚动（正数向上）。预留扩展，暂未接 UI</summary>

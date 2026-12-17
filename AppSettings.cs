@@ -103,6 +103,19 @@ public sealed class AppSettings
     public bool RealtimeSync { get; set; }
 
     /// <summary>
+    /// 是否允许手机遥控这台电脑（2026-12-16 P0，默认关闭）。
+    /// 关闭时拒绝所有中继遥控帧（含旧触控板 move/click/active）；
+    /// 开启时生成配对密钥，经局域网轮询的 rk 参数下发给手机，中继帧凭 HMAC 验签执行。
+    /// </summary>
+    public bool RemoteControlEnabled { get; set; }
+
+    /// <summary>
+    /// 遥控配对密钥（64 位 hex）。开启遥控时生成、关闭时清空；
+    /// 中继帧签名与验签的 HMAC 密钥直接用该 hex 字符串的 UTF-8 字节（两端一致）。
+    /// </summary>
+    public string RemoteControlKey { get; set; } = string.Empty;
+
+    /// <summary>
     /// 手机把文件传到云端后，是否自动打开云端取件页（2026-12-01 用户要求，**默认开**）。
     ///
     /// 触发源是手机经中继推来的 cloud 帧，不做任何云端轮询（轮询会把账单打起来，

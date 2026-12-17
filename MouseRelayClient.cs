@@ -76,6 +76,31 @@ public sealed class MouseRelayClient : IDisposable
     /// </summary>
     public Action<int, string>? OnCloudArrived { get; set; }
 
+    /// <summary>
+    /// 注入类下行帧的验签回调（2026-12-16）：返回 true 才允许执行。
+    /// 为 null 时保持旧行为（不验签）；托盘生产装配时一律设置，避免无鉴权中继帧注入本机。
+    /// </summary>
+    public Func<JsonElement, bool>? VerifyRemote { get; set; }
+
+    /// <summary>
+    /// 旧触控板帧是否也强制验签（2026-12-17）：遥控开关开启时置 true，
+    /// 关闭时保留历史行为（房间号即凭据），不破坏旧触控板中继通道。
+    /// </summary>
+    public bool RequireAuthForLegacy { get; set; }
+
+    /// <summary>
+    /// 遥控状态查询回调（2026-12-16）：返回 (state, pcName)，state 取 MouseProtocol.RemoteState*。
+    /// 手机遥控页每次心跳发带签名的 ping，这里回一帧 remote_state，手机据此在
+    /// 已连接 / 未开启 / 未配对 / 重连中 之间切换（见 docs\ui\remote-control-ui-spec-v1.md S2~S8）。
+    /// </summary>
+    public Func<(string State, string PcName)>? RemoteStateProvider { get; set; }
+
+    /// <summary>
+    /// 已验签的遥控页心跳回调（2026-12-16）：仅当遥控已开启、密钥匹配且状态为 ok 时触发。
+    /// 托盘据此刷新「手机遥控：已连接」状态行与「断开手机遥控」菜单项（后台线程回调）。
+    /// </summary>
+    public Action? OnRemoteActive { get; set; }
+
     /// <param name="room">房间号 = 本机 PcQrId（手机扫码后入同一房间）</param>
     /// <param name="relayUrl">中继 WebSocket 地址（settings.json 的 relayUrl，默认值见 AppSettings）</param>
     /// <param name="onMouse">收到手机触控板指令的回调（在后台线程执行，调用方需自行封送）</param>
@@ -228,6 +253,10 @@ public sealed class MouseRelayClient : IDisposable
             using var ws = new ClientWebSocket();
             try
             {
+                // 2026-12-17：.NET ClientWebSocket 默认按系统 WinINET 代理连接外侧地址，
+                // 本机系统代理开启时会把中继连接挂到超时（日志只见「中继断开：... canceled」）。
+                // 中继是自有公网直连服务，显式禁用代理，确保房间能连上。
+                ws.Options.Proxy = null;
                 var url = $"{_relayUri}?room={Uri.EscapeDataString(_room)}&role={MouseProtocol.RolePc}";
                 await ws.ConnectAsync(new Uri(url), _cts.Token);
                 Volatile.Write(ref _connected, 1);
@@ -426,8 +455,68 @@ public sealed class MouseRelayClient : IDisposable
                 OnClip.Invoke(clip);
                 return;
             }
+            // 手机「遥控电脑」页统一帧（2026-12-16）：必须验签通过才执行
+            if (kind == MouseProtocol.KindRemote)
+            {
+                var firstAct = root.TryGetProperty("act", out var factEl) && factEl.ValueKind == JsonValueKind.String
+                    ? factEl.GetString() ?? string.Empty
+                    : string.Empty;
+                // ping 只查询状态、不执行任何本机动作：验签失败也回状态（关开关/未配对/密钥失效时
+                // 手机才能进入 S2/S4 而不是干等超时进 S8）。验签通过而电脑状态却是 ok 以外的值，
+                // 说明电脑已关闭遥控或已重置密钥——同样直接回真实状态，让手机提示未配对。
+                if (firstAct == MouseProtocol.RemoteActPing)
+                {
+                    var verified = VerifyRemote is not null && VerifyRemote(root);
+                    var st = RemoteStateProvider?.Invoke() ?? (MouseProtocol.RemoteStateOff, string.Empty);
+                    var state = st.State;
+                    if (!verified && state == MouseProtocol.RemoteStateOk)
+                    {
+                        state = MouseProtocol.RemoteStateUnpaired;
+                    }
+                    if (verified && state == MouseProtocol.RemoteStateOk)
+                    {
+                        OnRemoteActive?.Invoke();
+                    }
+                    SendRemoteState(state, state == MouseProtocol.RemoteStateOk ? st.PcName : string.Empty);
+                    return;
+                }
+                if (VerifyRemote is null || !VerifyRemote(root))
+                {
+                    _log("[遥控] remote 帧验签失败或未启用，丢弃");
+                    return;
+                }
+                var rActive = root.TryGetProperty("active", out var raEl) && raEl.ValueKind == JsonValueKind.True;
+                var rDx = root.TryGetProperty("dx", out var rdxEl) && rdxEl.TryGetInt32(out var rdxv) ? rdxv : 0;
+                var rDy = root.TryGetProperty("dy", out var rdyEl) && rdyEl.TryGetInt32(out var rdyv) ? rdyv : 0;
+                var rClicks = root.TryGetProperty("clicks", out var rcEl) && rcEl.TryGetInt32(out var rcv) ? rcv : 0;
+                var rAct = root.TryGetProperty("act", out var ractEl) && ractEl.ValueKind == JsonValueKind.String
+                    ? ractEl.GetString() ?? string.Empty
+                    : string.Empty;
+                var rText = root.TryGetProperty("text", out var rtextEl) && rtextEl.ValueKind == JsonValueKind.String
+                    ? rtextEl.GetString() ?? string.Empty
+                    : string.Empty;
+                var rKey = root.TryGetProperty("key", out var rkeyEl) && rkeyEl.ValueKind == JsonValueKind.String
+                    ? rkeyEl.GetString() ?? string.Empty
+                    : string.Empty;
+                var rMods = root.TryGetProperty("mods", out var rmodsEl) && rmodsEl.ValueKind == JsonValueKind.String
+                    ? rmodsEl.GetString() ?? string.Empty
+                    : string.Empty;
+                var rScroll = root.TryGetProperty("scroll", out var rscrollEl) && rscrollEl.TryGetInt32(out var rscrollv) ? rscrollv : 0;
+                // 端到端时延采样统一在 TrayContext.ExecuteMouseCommand 里做（中继与局域网共用一处），
+                // 这里只负责透传 rTs 供其记录；口径为「手机发帧时间戳 → 托盘收到并准备注入」，含双端时钟差。
+                var rTs = root.TryGetProperty("ts", out var rtsEl) && rtsEl.TryGetInt64(out var rtsv) ? rtsv : 0;
+                // 中继路径已在本函数内验签（VerifyRemote），构造时标记 Verified=true
+                _onMouse(new RemoteMouse(MouseProtocol.KindRemote, rActive, rDx, rDy, rClicks, rAct, rText, rKey, rMods, rScroll, true, 0, rTs, string.Empty));
+                return;
+            }
             if (kind is not (MouseProtocol.KindMove or MouseProtocol.KindClick or MouseProtocol.KindActive))
             {
+                return;
+            }
+            // 旧触控板帧同样必须验签（中继房间键只有通道 A，不能只靠房间号防注入）
+            if (RequireAuthForLegacy && (VerifyRemote is null || !VerifyRemote(root)))
+            {
+                _log($"[遥控] {kind} 帧验签失败，丢弃");
                 return;
             }
             var active = root.TryGetProperty("active", out var activeEl) && activeEl.ValueKind == JsonValueKind.True;
@@ -522,6 +611,26 @@ public sealed class MouseRelayClient : IDisposable
         }
         _ = SendAsync(frame);
         return true;
+    }
+
+    /// <summary>
+    /// 经中继向手机回一帧遥控状态（2026-12-16）。断开时静默丢弃：
+    /// 手机侧有 10 秒无回执进入重连、最终失败的状态机，不依赖单帧必达。
+    /// pcName 为空时不带电脑名，避免未验签的 ping 套出机器名。
+    /// </summary>
+    public void SendRemoteState(string state, string pcName)
+    {
+        if (!IsConnected || string.IsNullOrEmpty(state))
+        {
+            return;
+        }
+        _ = SendAsync(new
+        {
+            kind = MouseProtocol.KindRemoteState,
+            state,
+            pcName = pcName ?? string.Empty,
+            ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        });
     }
 
     private async Task SendAsync(object frame)    {

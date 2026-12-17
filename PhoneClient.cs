@@ -26,7 +26,10 @@ public sealed record RemoteClip(long Id, string Text, bool Enter, string Mode, b
 /// dx/dy 是「自上次消费以来累积的位移」，不是单帧位移——手机端会合并未消费的拖拽事件，
 /// 电脑端每次消费都追平到手机当前手势位置，光标因此始终跟手。
 /// </summary>
-public sealed record RemoteMouse(string Kind, bool Active, int Dx, int Dy, int Clicks);
+public sealed record RemoteMouse(
+    string Kind, bool Active, int Dx, int Dy, int Clicks,
+    string Act = "", string Text = "", string Key = "", string Mods = "", int Scroll = 0,
+    bool Verified = false, long Seq = 0, long Ts = 0, string Sig = "");
 
 /// <summary>
 /// 中继推送来的文字/实时帧（方案 A 推送架构，2026-11-28）。
@@ -96,9 +99,20 @@ public sealed class PhoneClient : IDisposable
     /// 拉取一条待执行的鼠标指令。手机端无待执行指令时返回 204，这里对应返回 null。
     /// 触控板激活期间电脑端会以 30ms 间隔调用本方法（见 TrayContext 的快轮询切换）。
     /// </summary>
-    public async Task<RemoteMouse?> GetMouseCommandAsync(DiscoveredPhone phone, CancellationToken ct = default)
+    public async Task<RemoteMouse?> GetMouseCommandAsync(
+        DiscoveredPhone phone, CancellationToken ct = default, string? pairKey = null, string? pairRoom = null)
     {
         var url = $"http://{phone.Host}:{phone.Port}/api/mouse/latest?t={Uri.EscapeDataString(phone.Token)}";
+        // 遥控配对（2026-12-16）：电脑在同网带令牌轮询时顺带下发 rk（配对密钥）与 rr（房间号），
+        // 手机端收到即持久化；跨网中继帧用该密钥做 HMAC。密钥只走已鉴权的局域网 HTTP，绝不进日志。
+        if (!string.IsNullOrEmpty(pairKey))
+        {
+            url += $"&rk={Uri.EscapeDataString(pairKey)}";
+            if (!string.IsNullOrEmpty(pairRoom))
+            {
+                url += $"&rr={Uri.EscapeDataString(pairRoom)}";
+            }
+        }
         // 与 GetLatestClipAsync 保持一致的读取方式（GetAsync + ReadAsStringAsync）：
         // 这里刻意不用 HttpCompletionOption.ResponseHeadersRead —— 204 空响应下
         // 提前释放会让手机端的连接状态机拿到半包，触发「请求解析失败」并在 30ms
@@ -126,7 +140,26 @@ public sealed class PhoneClient : IDisposable
         var dx = root.TryGetProperty("dx", out var x) && x.TryGetInt32(out var dxv) ? dxv : 0;
         var dy = root.TryGetProperty("dy", out var y) && y.TryGetInt32(out var dyv) ? dyv : 0;
         var clicks = root.TryGetProperty("clicks", out var c) && c.TryGetInt32(out var cv) ? cv : 0;
-        return new RemoteMouse(kind, active, dx, dy, clicks);
+        var act = root.TryGetProperty("act", out var actEl) && actEl.ValueKind == JsonValueKind.String
+            ? actEl.GetString() ?? string.Empty
+            : string.Empty;
+        var text = root.TryGetProperty("text", out var textEl) && textEl.ValueKind == JsonValueKind.String
+            ? textEl.GetString() ?? string.Empty
+            : string.Empty;
+        var key = root.TryGetProperty("key", out var keyEl) && keyEl.ValueKind == JsonValueKind.String
+            ? keyEl.GetString() ?? string.Empty
+            : string.Empty;
+        var mods = root.TryGetProperty("mods", out var modsEl) && modsEl.ValueKind == JsonValueKind.String
+            ? modsEl.GetString() ?? string.Empty
+            : string.Empty;
+        var scroll = root.TryGetProperty("scroll", out var scrollEl) && scrollEl.TryGetInt32(out var scrollV) ? scrollV : 0;
+        // 局域网遥控帧（2026-12-17）：带 seq/ts/sig，由 TrayContext 用配对密钥验签后才执行
+        var seq = root.TryGetProperty("seq", out var seqEl) && seqEl.TryGetInt64(out var seqV) ? seqV : 0;
+        var ts = root.TryGetProperty("ts", out var tsEl) && tsEl.TryGetInt64(out var tsV) ? tsV : 0;
+        var sig = root.TryGetProperty("sig", out var sigEl) && sigEl.ValueKind == JsonValueKind.String
+            ? sigEl.GetString() ?? string.Empty
+            : string.Empty;
+        return new RemoteMouse(kind, active, dx, dy, clicks, act, text, key, mods, scroll, false, seq, ts, sig);
     }
 
     /// <summary>
