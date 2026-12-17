@@ -1,0 +1,221 @@
+{
+  "route": "A",
+  "routeName": "专用 STA 线程 PerMonitorV2 承载遮罩（进程保持 Unaware）",
+  "time": "2026-12-17 17:23:12",
+  "os": "Microsoft Windows 10.0.26200",
+  "envUnaware": {
+    "label": "主线程（Unaware）",
+    "threadContext": "awareness=0 (0=Unaware,1=System,2=PerMonitor,3=PerMonitorV2) ctxEqualUnaware=True ctxEqualPMv2=False",
+    "getSystemMetrics": "1280x800",
+    "virtualScreen": "0,0,1280x800",
+    "getSystemMetricsForDpi@96": "1280x800",
+    "getSystemMetricsForDpi@monitor": "1280x800",
+    "getDpiForSystem": 96,
+    "getDpiForMonitor": "96x96",
+    "monitorSizeFromMetricsForDpi": "n/a",
+    "physicalFromMonitorDpi": "1280x800",
+    "desktopDc.iHorzRes": 1280,
+    "desktopDc.iVertRes": 800,
+    "desktopDc.desktopHorzRes": 1920,
+    "desktopDc.desktopVertRes": 1200,
+    "winFormsPrimaryBounds": "0,0,1920x1200",
+    "winFormsWorkingArea": "0,0,1920x1128",
+    "winFormsScreenCount": 1
+  },
+  "envAware": {
+    "label": "辅助线程 PerMonitorV2",
+    "threadContext": "awareness=2 (0=Unaware,1=System,2=PerMonitor,3=PerMonitorV2) ctxEqualUnaware=False ctxEqualPMv2=True",
+    "getSystemMetrics": "1920x1200",
+    "virtualScreen": "0,0,1920x1200",
+    "getSystemMetricsForDpi@96": "1920x1200",
+    "getSystemMetricsForDpi@monitor": "1920x1200",
+    "getDpiForSystem": 144,
+    "getDpiForMonitor": "144x144",
+    "monitorSizeFromMetricsForDpi": "n/a",
+    "physicalFromMonitorDpi": "1920x1200",
+    "desktopDc.iHorzRes": 1920,
+    "desktopDc.iVertRes": 1200,
+    "desktopDc.desktopHorzRes": 1920,
+    "desktopDc.desktopVertRes": 1200,
+    "winFormsPrimaryBounds": "0,0,1920x1200",
+    "winFormsWorkingArea": "0,0,1920x1128",
+    "winFormsScreenCount": 1
+  },
+  "dpi": 144,
+  "scale": 1.5,
+  "logical": "1280x800",
+  "physical": "1920x1200",
+  "coordScale": 1.5,
+  "physScale": 1,
+  "hasInputDesktop": true,
+  "foregroundBefore": "hwnd=66966 title=DS Bot",
+  "form": {
+    "threadContextInCtor": "awareness=2 (0=Unaware,1=System,2=PerMonitor,3=PerMonitorV2) ctxEqualUnaware=False ctxEqualPMv2=True",
+    "requestedClientSize": "1920x1200",
+    "deviceDpi": 144,
+    "autoScaleMode": "None",
+    "threadContext": "awareness=2 (0=Unaware,1=System,2=PerMonitor,3=PerMonitorV2) ctxEqualUnaware=False ctxEqualPMv2=True",
+    "clientSize": "1920x1200",
+    "bounds": "0,0,1920x1200",
+    "location": "0,0",
+    "getDpiForWindow": 144,
+    "graphicsDpiX/Y": "144/144",
+    "windowRectFromUiThread": "0,0,1920x1200",
+    "clientRectFromUiThread": "0,0,1920x1200",
+    "pointToScreenOriginFromUiThread": "0,0",
+    "topMost": true,
+    "visible": true
+  },
+  "input": {
+    "inputReceived": true,
+    "expectedDownClient": "384,264",
+    "expectedUpClient": "1056,576",
+    "actualDownClient": "384,264",
+    "actualUpClient": "1056,576",
+    "downDeviationPx": 0,
+    "upDeviationPx": 0,
+    "expectedSelectionClient": "384,264,672,312",
+    "actualSelectionClient": "384,264,672,312",
+    "selectionDeviationPx": 0,
+    "selectionPhysicalExpected": "384,264,672,312",
+    "mouseEvents": [
+      {
+        "kind": "down",
+        "t_ms": 906,
+        "client": "384,264",
+        "screenFromPointToScreen": "384,264",
+        "cursorPhysical": "384,264"
+      },
+      {
+        "kind": "move",
+        "t_ms": 1104,
+        "client": "600,360",
+        "screenFromPointToScreen": "600,360",
+        "cursorPhysical": "600,360"
+      },
+      {
+        "kind": "move",
+        "t_ms": 1237,
+        "client": "840,450",
+        "screenFromPointToScreen": "840,450",
+        "cursorPhysical": "840,450"
+      },
+      {
+        "kind": "move",
+        "t_ms": 1387,
+        "client": "1056,576",
+        "screenFromPointToScreen": "1056,576",
+        "cursorPhysical": "1056,576"
+      },
+      {
+        "kind": "up",
+        "t_ms": 1533,
+        "client": "1056,576",
+        "screenFromPointToScreen": "1056,576",
+        "cursorPhysical": "1056,576"
+      }
+    ],
+    "syntheticSteps": [
+      {
+        "step": "point0",
+        "targetClient": "384,264",
+        "setCursorPosOk": true,
+        "cursorBefore": "1056,576",
+        "cursorAfter": "384,264",
+        "t_ms": 656
+      },
+      {
+        "step": "point1",
+        "targetClient": "600,360",
+        "setCursorPosOk": true,
+        "cursorBefore": "384,264",
+        "cursorAfter": "600,360",
+        "t_ms": 1091
+      },
+      {
+        "step": "point2",
+        "targetClient": "840,450",
+        "setCursorPosOk": true,
+        "cursorBefore": "600,360",
+        "cursorAfter": "840,450",
+        "t_ms": 1235
+      },
+      {
+        "step": "point3",
+        "targetClient": "1056,576",
+        "setCursorPosOk": true,
+        "cursorBefore": "840,450",
+        "cursorAfter": "1056,576",
+        "t_ms": 1377
+      }
+    ]
+  },
+  "captureOverlay": {
+    "file": "route-a-overlay-capture.png",
+    "width": 1920,
+    "height": 1200,
+    "expectedSize": "1920x1200",
+    "sizeOk": true,
+    "markers": [
+      {
+        "name": "markerA_magenta",
+        "color": "#FF00FF",
+        "clientRect": "150,150,60,60",
+        "expectedPhysical": "150,150,60,60",
+        "foundPhysical": "150,150,60,60",
+        "deviationPx": 0,
+        "centerDeviationPx": 0
+      },
+      {
+        "name": "markerB_green",
+        "color": "#00FF00",
+        "clientRect": "1710,990,60,60",
+        "expectedPhysical": "1710,990,60,60",
+        "foundPhysical": "1710,990,60,60",
+        "deviationPx": 0,
+        "centerDeviationPx": 0
+      }
+    ],
+    "selectionPhysicalExpected": "384,264,672,312",
+    "yellowBorderFound": "383,263,675,315",
+    "yellowBorderDeviationPx": 3,
+    "yellowBorderCenterDeltaPx": "0,0",
+    "export": {
+      "file": "route-a-selection-crop.png",
+      "rectPhysical": "384,264,672,312",
+      "width": 672,
+      "height": 312,
+      "expectedWidth": 672,
+      "expectedHeight": 312,
+      "sizeOk": true
+    }
+  },
+  "captureDesktop": {
+    "file": "route-a-desktop-capture.png",
+    "width": 1920,
+    "height": 1200,
+    "expectedSize": "1920x1200",
+    "sizeOk": true,
+    "visibleWindow": false
+  },
+  "completedAt": "2026-12-17 17:23:16.222",
+  "durationMs": 3409,
+  "eventsLog": [
+    "窗体构造完成，ClientSize=1920x1200",
+    "OnShown：ClientSize=1920x1200，bounds={X=0,Y=0,Width=1920,Height=1200}，线程=awareness=2 (0=Unaware,1=System,2=PerMonitor,3=PerMonitorV2) ctxEqualUnaware=False ctxEqualPMv2=True",
+    "遮罩已隐藏，截图真实桌面"
+  ],
+  "pass": {
+    "inputAligned_le1px": true,
+    "overlayCaptureSizeOk": true,
+    "desktopCaptureSizeOk": true,
+    "maxMarkerDeviationPx": 0,
+    "markersAligned_le1px": true,
+    "maxMarkerCenterDeviationPx": 0,
+    "markersCenterAligned_le1px": true,
+    "yellowBorderDeviationPx": 3,
+    "yellowBorderCenterDeltaPx": "0,0",
+    "yellowBorderCenterAligned_le1px": true,
+    "exportSizeOk": true
+  }
+}

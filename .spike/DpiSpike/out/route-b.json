@@ -1,0 +1,230 @@
+{
+  "route": "B",
+  "routeName": "Unaware 遮罩逻辑坐标 + 独立 PerMonitorV2 线程物理像素捕获（每屏 dpi/96 映射）",
+  "time": "2026-12-17 17:23:16",
+  "os": "Microsoft Windows 10.0.26200",
+  "envUnaware": {
+    "label": "主线程（Unaware，窗体线程）",
+    "threadContext": "awareness=0 (0=Unaware,1=System,2=PerMonitor,3=PerMonitorV2) ctxEqualUnaware=True ctxEqualPMv2=False",
+    "getSystemMetrics": "1280x800",
+    "virtualScreen": "0,0,1280x800",
+    "getSystemMetricsForDpi@96": "1280x800",
+    "getSystemMetricsForDpi@monitor": "1280x800",
+    "getDpiForSystem": 96,
+    "getDpiForMonitor": "96x96",
+    "monitorSizeFromMetricsForDpi": "n/a",
+    "physicalFromMonitorDpi": "1280x800",
+    "desktopDc.iHorzRes": 1280,
+    "desktopDc.iVertRes": 800,
+    "desktopDc.desktopHorzRes": 1920,
+    "desktopDc.desktopVertRes": 1200,
+    "winFormsPrimaryBounds": "0,0,1280x800",
+    "winFormsWorkingArea": "0,0,1280x752",
+    "winFormsScreenCount": 1
+  },
+  "envAware": {
+    "label": "辅助线程 PerMonitorV2",
+    "threadContext": "awareness=2 (0=Unaware,1=System,2=PerMonitor,3=PerMonitorV2) ctxEqualUnaware=False ctxEqualPMv2=True",
+    "getSystemMetrics": "1920x1200",
+    "virtualScreen": "0,0,1920x1200",
+    "getSystemMetricsForDpi@96": "1920x1200",
+    "getSystemMetricsForDpi@monitor": "1920x1200",
+    "getDpiForSystem": 144,
+    "getDpiForMonitor": "144x144",
+    "monitorSizeFromMetricsForDpi": "n/a",
+    "physicalFromMonitorDpi": "1920x1200",
+    "desktopDc.iHorzRes": 1920,
+    "desktopDc.iVertRes": 1200,
+    "desktopDc.desktopHorzRes": 1920,
+    "desktopDc.desktopVertRes": 1200,
+    "winFormsPrimaryBounds": "0,0,1280x800",
+    "winFormsWorkingArea": "0,0,1280x752",
+    "winFormsScreenCount": 1
+  },
+  "dpi": 144,
+  "scale": 1.5,
+  "logical": "1280x800",
+  "physical": "1920x1200",
+  "coordScale": 1,
+  "physScale": 1.5,
+  "setHighDpiModeUnaware": false,
+  "setHighDpiModeError": "",
+  "hasInputDesktop": true,
+  "foregroundBefore": "hwnd=66966 title=DS Bot",
+  "form": {
+    "threadContextInCtor": "awareness=0 (0=Unaware,1=System,2=PerMonitor,3=PerMonitorV2) ctxEqualUnaware=True ctxEqualPMv2=False",
+    "requestedClientSize": "1280x800",
+    "deviceDpi": 96,
+    "autoScaleMode": "None",
+    "threadContext": "awareness=0 (0=Unaware,1=System,2=PerMonitor,3=PerMonitorV2) ctxEqualUnaware=True ctxEqualPMv2=False",
+    "clientSize": "1280x800",
+    "bounds": "0,0,1280x800",
+    "location": "0,0",
+    "getDpiForWindow": 96,
+    "graphicsDpiX/Y": "96/96",
+    "windowRectFromUiThread": "0,0,1280x800",
+    "clientRectFromUiThread": "0,0,1280x800",
+    "pointToScreenOriginFromUiThread": "0,0",
+    "windowRectFromAwareThread": "0,0,1920x1200",
+    "topMost": true,
+    "visible": true
+  },
+  "input": {
+    "inputReceived": true,
+    "expectedDownClient": "256,176",
+    "expectedUpClient": "704,384",
+    "actualDownClient": "256,176",
+    "actualUpClient": "704,384",
+    "downDeviationPx": 0,
+    "upDeviationPx": 0,
+    "expectedSelectionClient": "256,176,448,208",
+    "actualSelectionClient": "256,176,448,208",
+    "selectionDeviationPx": 0,
+    "selectionPhysicalExpected": "384,264,672,312",
+    "mouseEvents": [
+      {
+        "kind": "down",
+        "t_ms": 929,
+        "client": "256,176",
+        "screenFromPointToScreen": "256,176",
+        "cursorPhysical": "(unaware 线程无法直接读出物理坐标)"
+      },
+      {
+        "kind": "move",
+        "t_ms": 1111,
+        "client": "400,240",
+        "screenFromPointToScreen": "400,240",
+        "cursorPhysical": "(unaware 线程无法直接读出物理坐标)"
+      },
+      {
+        "kind": "move",
+        "t_ms": 1244,
+        "client": "560,300",
+        "screenFromPointToScreen": "560,300",
+        "cursorPhysical": "(unaware 线程无法直接读出物理坐标)"
+      },
+      {
+        "kind": "move",
+        "t_ms": 1377,
+        "client": "704,384",
+        "screenFromPointToScreen": "704,384",
+        "cursorPhysical": "(unaware 线程无法直接读出物理坐标)"
+      },
+      {
+        "kind": "up",
+        "t_ms": 1566,
+        "client": "704,384",
+        "screenFromPointToScreen": "704,384",
+        "cursorPhysical": "(unaware 线程无法直接读出物理坐标)"
+      }
+    ],
+    "syntheticSteps": [
+      {
+        "step": "point0",
+        "targetClient": "256,176",
+        "setCursorPosOk": true,
+        "cursorBefore": "704,384",
+        "cursorAfter": "256,176",
+        "t_ms": 680
+      },
+      {
+        "step": "point1",
+        "targetClient": "400,240",
+        "setCursorPosOk": true,
+        "cursorBefore": "256,176",
+        "cursorAfter": "400,240",
+        "t_ms": 1107
+      },
+      {
+        "step": "point2",
+        "targetClient": "560,300",
+        "setCursorPosOk": true,
+        "cursorBefore": "400,240",
+        "cursorAfter": "560,300",
+        "t_ms": 1234
+      },
+      {
+        "step": "point3",
+        "targetClient": "704,384",
+        "setCursorPosOk": true,
+        "cursorBefore": "560,300",
+        "cursorAfter": "704,384",
+        "t_ms": 1376
+      }
+    ]
+  },
+  "captureOverlay": {
+    "file": "route-b-overlay-capture.png",
+    "width": 1920,
+    "height": 1200,
+    "expectedSize": "1920x1200",
+    "sizeOk": true,
+    "markers": [
+      {
+        "name": "markerA_magenta",
+        "color": "#FF00FF",
+        "clientRect": "100,100,40,40",
+        "expectedPhysical": "150,150,60,60",
+        "foundPhysical": "151,151,58,58",
+        "deviationPx": 2,
+        "centerDeviationPx": 0
+      },
+      {
+        "name": "markerB_green",
+        "color": "#00FF00",
+        "clientRect": "1140,660,40,40",
+        "expectedPhysical": "1710,990,60,60",
+        "foundPhysical": "1711,991,58,58",
+        "deviationPx": 2,
+        "centerDeviationPx": 0
+      }
+    ],
+    "selectionPhysicalExpected": "384,264,672,312",
+    "yellowBorderFound": "383,263,676,316",
+    "yellowBorderDeviationPx": 4,
+    "yellowBorderCenterDeltaPx": "1,1",
+    "export": {
+      "file": "route-b-selection-crop.png",
+      "rectPhysical": "384,264,672,312",
+      "width": 672,
+      "height": 312,
+      "expectedWidth": 672,
+      "expectedHeight": 312,
+      "sizeOk": true
+    },
+    "unawareThreadCapture": {
+      "file": "route-b-unaware-thread-capture.png",
+      "width": 1280,
+      "height": 800,
+      "note": "Unaware 线程直接 CopyFromScreen 得到逻辑像素尺寸（被系统按缩放比例虚拟化）"
+    }
+  },
+  "captureDesktop": {
+    "file": "route-b-desktop-capture.png",
+    "width": 1920,
+    "height": 1200,
+    "expectedSize": "1920x1200",
+    "sizeOk": true,
+    "visibleWindow": false
+  },
+  "completedAt": "2026-12-17 17:23:20.123",
+  "durationMs": 3552,
+  "eventsLog": [
+    "窗体构造完成，ClientSize=1280x800",
+    "OnShown：ClientSize=1280x800，bounds={X=0,Y=0,Width=1280,Height=800}，线程=awareness=0 (0=Unaware,1=System,2=PerMonitor,3=PerMonitorV2) ctxEqualUnaware=True ctxEqualPMv2=False",
+    "遮罩已隐藏，截图真实桌面"
+  ],
+  "pass": {
+    "inputAligned_le1px": true,
+    "overlayCaptureSizeOk": true,
+    "desktopCaptureSizeOk": true,
+    "maxMarkerDeviationPx": 2,
+    "markersAligned_le1px": false,
+    "maxMarkerCenterDeviationPx": 0,
+    "markersCenterAligned_le1px": true,
+    "yellowBorderDeviationPx": 4,
+    "yellowBorderCenterDeltaPx": "1,1",
+    "yellowBorderCenterAligned_le1px": true,
+    "exportSizeOk": true
+  }
+}

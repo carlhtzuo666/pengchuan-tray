@@ -43,3 +43,5 @@ Package/output/
 # 里面的 dll/exe 是构建产物，清单权威版已并入 Package/AppxManifest.xml，
 # 因此整目录不入库（避免二进制与重复清单漂移）。
 package-sparse/
+# Spike 期间 dotnet 工具链状态目录（本地缓存，不入库）
+.spike/.dotnet-home/
