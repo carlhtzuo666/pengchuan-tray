@@ -205,6 +205,14 @@ public sealed class TrayContext : ApplicationContext
     private readonly object _openGate = new();
     /** 已下载过的文件去重键（名字|大小|时间）；重启托盘会重新收一遍，但不会覆盖已有同名文件 */
     private readonly HashSet<string> _received = new();
+    /// <summary>
+    /// 同一发件箱文件的共享下载闸（V1.33 重复投递修复）：轮询与「文件投递帧」两路共用，
+    /// 已接收并落盘的文件直接复用路径、不再第二次下载；旧行为两路并发时第二路会被改名成
+    /// 「名字 (1)」，电脑端于是出现两份完整文件（2026-12-17 真机日志实证）。
+    /// </summary>
+    private readonly SemaphoreSlim _fileDownloadGate = new(1, 1);
+    /** 已接收文件的落地路径（DedupKey → 路径），供文件投递帧复用已下载文件 */
+    private readonly Dictionary<string, string> _receivedPaths = new(StringComparer.Ordinal);
     /** 轮询发件箱进行中标志：避免 2 秒定时器重入并发下载同一批文件 */
     private bool _polling;
     /** 已处理的最大文字 id：按 id 去重，避免同一条反复写剪贴板 */
@@ -991,11 +999,39 @@ public sealed class TrayContext : ApplicationContext
         var downloaded = 0;
         foreach (var file in files)
         {
-            await _phone.DownloadAsync(phone, file, folder, progress);
-            _received.Add(file.DedupKey);
+            await DownloadOnceAsync(phone, file, folder, progress);
             downloaded++;
         }
         return downloaded;
+    }
+
+    /// <summary>
+    /// 同一发件箱文件只下载一次（V1.33 重复投递修复）：
+    /// 轮询（PollOutboxAsync）与文件投递帧（DeliverFilesAsync）都调用本入口；
+    /// 已接收且落地文件仍存在 → 直接返回已有路径；否则串行下载到默认路径并登记。
+    /// 用串行闸避免两路并发：旧行为第二路在首路文件未写完时被 PhoneClient.ResolveWritablePath
+    /// 改名成「名字 (1)」，导致电脑端出现两份完整文件。
+    /// </summary>
+    private async Task<string> DownloadOnceAsync(DiscoveredPhone phone, RemoteFile file, string folder,
+        IProgress<double>? progress = null)
+    {
+        await _fileDownloadGate.WaitAsync();
+        try
+        {
+            if (_receivedPaths.TryGetValue(file.DedupKey, out var existing) && File.Exists(existing))
+            {
+                _received.Add(file.DedupKey);
+                return existing;
+            }
+            var path = await _phone.DownloadAsync(phone, file, folder, progress, CancellationToken.None);
+            _received.Add(file.DedupKey);
+            _receivedPaths[file.DedupKey] = path;
+            return path;
+        }
+        finally
+        {
+            _fileDownloadGate.Release();
+        }
     }
 
     /// <summary>
@@ -1314,8 +1350,8 @@ public sealed class TrayContext : ApplicationContext
             {
                 // 下载用 CancellationToken.None：800ms 只用于「列目录」快速判活，
                 // 同网大文件下载可能远超该时长，不能被它误杀。
-                var path = await _phone.DownloadAsync(phone, f, folder, null, CancellationToken.None);
-                _received.Add(f.DedupKey);
+                // 走共享下载入口：轮询已下载落盘的文件直接复用路径，避免重复下载出第二份
+                var path = await DownloadOnceAsync(phone, f, folder);
                 saved.Add(path);
             }
             catch (Exception ex)
