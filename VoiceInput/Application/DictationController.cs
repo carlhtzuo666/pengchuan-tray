@@ -231,6 +231,37 @@ internal sealed class DictationController : IDisposable
         _ = Task.Run(() => TranscribeAndInjectAsync());
     }
 
+    /// <summary>
+    /// 取消当前录音：丢弃已录内容，不识别也不注入（批注会话关闭时清掉未完成的说话）。
+    /// 仅在 Recording 状态有效；其余状态直接返回。
+    /// </summary>
+    public void CancelRecording()
+    {
+        CancellationTokenSource? maxCts;
+        lock (_gate)
+        {
+            if (_disposed || _state != DictationState.Recording)
+            {
+                return;
+            }
+            _state = DictationState.Idle;
+            maxCts = _maxDurationCts;
+            _maxDurationCts = null;
+        }
+        maxCts?.Cancel();
+        maxCts?.Dispose();
+        try
+        {
+            _audio.Stop(); // 丢弃采样，不进识别
+        }
+        catch (Exception ex)
+        {
+            _log($"取消录音收尾异常：{ex.GetType().Name}: {ex.Message}");
+        }
+        _log("录音已取消（未识别、未注入）");
+        RaiseState(DictationState.Idle);
+    }
+
     private async Task TranscribeAndInjectAsync()
     {
         CapturedAudio captured;

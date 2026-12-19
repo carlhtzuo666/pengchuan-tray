@@ -374,6 +374,30 @@ public sealed class AppSettings
         return sub?.GetValue("MachineGuid") as string ?? string.Empty;
     }
 
+    // ===== 屏幕批注（FR-61，2026-12-17）=====
+
+    /// <summary>开启屏幕批注的全局热键（默认 Ctrl+Alt+S；留空 = 不注册热键）。</summary>
+    public string ScreenAnnotationHotkey { get; set; } = "Ctrl+Alt+S";
+
+    /// <summary>批注素材保存目录；空 = 应用数据目录下的 screen-annotations。</summary>
+    public string ScreenAnnotationSaveDir { get; set; } = string.Empty;
+
+    /// <summary>批注素材自动清理的保留天数；0 = 不自动清理（默认）。</summary>
+    public int ScreenAnnotationAutoCleanDays { get; set; }
+
+    /// <summary>
+    /// 批注会话期间是否把语音转写写入当前选中标记的说明（默认开）。
+    /// 关掉后语音注入行为回到会话外的老样子（写入当前焦点窗口）。
+    /// </summary>
+    public bool ScreenAnnotationVoiceNoteEnabled { get; set; } = true;
+
+    /// <summary>实际生效的批注素材保存目录（不落盘）。</summary>
+    [JsonIgnore]
+    public string ResolvedScreenAnnotationDir =>
+        string.IsNullOrWhiteSpace(ScreenAnnotationSaveDir)
+            ? Path.Combine(DataDirectory(), "screen-annotations")
+            : ScreenAnnotationSaveDir.Trim();
+
     // ===== 语音输入（中键长按说话）=====
 
     /// <summary>发送键：普通回车（默认）。聊天工具里 Enter 即发送。</summary>

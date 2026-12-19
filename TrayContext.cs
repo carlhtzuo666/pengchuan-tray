@@ -358,6 +358,17 @@ public sealed class TrayContext : ApplicationContext
     private VoiceInput.Infrastructure.ModelStore? _modelStore;
     /// <summary>「正在听 / 识别中 / 已输入」浮动指示器</summary>
     private VoiceInput.Infrastructure.VoiceIndicator? _indicator;
+    /// <summary>屏幕批注控制器（FR-61；独立 STA 线程承载遮罩/批注窗口）</summary>
+    private ScreenAnnotation.Application.ScreenAnnotationController? _annotation;
+    /// <summary>屏幕批注托盘子菜单项（热键文案在设置保存后刷新）</summary>
+    private readonly ToolStripMenuItem _annoRegionItem;
+    private readonly ToolStripMenuItem _annoFullItem;
+    private readonly ToolStripMenuItem _annoLongItem;
+    private readonly ToolStripMenuItem _annoMaterialsItem;
+    private readonly ToolStripMenuItem _annoSettingsItem;
+    /// <summary>批注素材 / 批注设置窗口（托盘线程持有，避免被 GC 回收）</summary>
+    private ScreenAnnotation.Infrastructure.AnnotationMaterialsForm? _materialsForm;
+    private ScreenAnnotation.Infrastructure.AnnotationSettingsForm? _settingsForm;
     /** 状态外化：只读状态行（手机/中继/健康度），不可点击 */
     private readonly ToolStripMenuItem _healthItem;
     /** 「复制诊断信息」：把通道读数放进剪贴板便于反馈（绝不包含正文） */
@@ -452,6 +463,17 @@ public sealed class TrayContext : ApplicationContext
         _localSendPinItem = new ToolStripMenuItem("LocalSend：PIN 保护", null, (_, _) => ToggleLocalSendPin());
         _localSendRegenPinItem = new ToolStripMenuItem("LocalSend：重新生成 PIN", null, (_, _) => RegenerateLocalSendPin());
 
+        // 屏幕批注（FR-61，2026-12-17）：区域/全屏/长截图 / 素材 / 设置
+        _annoRegionItem = new ToolStripMenuItem(
+            string.IsNullOrWhiteSpace(_settings.ScreenAnnotationHotkey)
+                ? "屏幕批注：区域截图"
+                : $"屏幕批注：区域截图（{_settings.ScreenAnnotationHotkey}）",
+            null, (_, _) => _annotation?.StartRegionCapture());
+        _annoFullItem = new ToolStripMenuItem("屏幕批注：全屏截图", null, (_, _) => _annotation?.StartFullScreenCapture());
+        _annoLongItem = new ToolStripMenuItem("屏幕批注：长截图（实验）", null, (_, _) => _annotation?.StartLongCapture());
+        _annoMaterialsItem = new ToolStripMenuItem("屏幕批注：批注素材", null, (_, _) => ShowAnnotationMaterials());
+        _annoSettingsItem = new ToolStripMenuItem("屏幕批注：设置", null, (_, _) => ShowAnnotationSettings());
+
         // 最近验证码兜底行（UI 规范 §5.3）：有验证码到达后才显示，点击复制到剪贴板
         _lastCodeItem = new ToolStripMenuItem("验证码（暂无）", null, (_, _) => CopyLastCode());
         _lastCodeItem.Visible = false;
@@ -491,6 +513,13 @@ public sealed class TrayContext : ApplicationContext
         menu.Items.Add(_startupItem);
         menu.Items.Add(_shellItem);
         menu.Items.Add(new ToolStripSeparator());
+        // 屏幕批注入口（FR-61）：截图批注 / 素材 / 设置
+        menu.Items.Add(_annoRegionItem);
+        menu.Items.Add(_annoFullItem);
+        menu.Items.Add(_annoLongItem);
+        menu.Items.Add(_annoMaterialsItem);
+        menu.Items.Add(_annoSettingsItem);
+        menu.Items.Add(new ToolStripSeparator());
         // 语音输入放前面：这是高频操作，不该埋在最底下
         menu.Items.Add(_voiceItem);
         menu.Items.Add(_voiceModeItem);
@@ -518,6 +547,8 @@ public sealed class TrayContext : ApplicationContext
         };
         // 点击气泡：仅当当前气泡是验证码气泡时复制（规范 §5.2：气球通知没有内嵌按钮）
         _icon.BalloonTipClicked += (_, _) => OnBalloonClicked();
+        // 屏幕批注（FR-61）：独立 STA 线程 + 全局热键；语音链路建好后自动接入转写路由
+        StartScreenAnnotation();
 
         _discovery.Changed += OnPhoneChanged;
         _discovery.Start();
@@ -2446,10 +2477,15 @@ public sealed class TrayContext : ApplicationContext
                 Math.Clamp(Environment.ProcessorCount - 1, 2, 8));
             recognizer.SetLanguage(_settings.VoiceLanguage);
 
-            var sink = new VoiceInput.Infrastructure.TextInjectorSink
+            VoiceInput.Domain.ITextSink sink = new VoiceInput.Infrastructure.TextInjectorSink
             {
                 SendKeyKind = _settings.VoiceSendKey,
             };
+            // 批注会话期间把转写写进当前标记说明（会话外原样交回注入器，行为不变）
+            if (_annotation is not null)
+            {
+                sink = new ScreenAnnotation.Infrastructure.RoutingTextSink(sink, _annotation);
+            }
 
             _indicator = new VoiceInput.Infrastructure.VoiceIndicator(Log);
 
@@ -2557,6 +2593,12 @@ public sealed class TrayContext : ApplicationContext
     /// <summary>状态变化 → 指示器。这是用户能看见「正在听」的唯一反馈，必须有。</summary>
     private void OnVoiceStateChanged(VoiceInput.Domain.DictationState state)
     {
+        // 批注覆盖层自己显示「正在听 / 识别中」；会话内不再弹全局指示器，避免两层提示打架
+        _annotation?.NotifyVoiceState(state);
+        if (_annotation?.IsNoteSessionActive == true)
+        {
+            return;
+        }
         switch (state)
         {
             case VoiceInput.Domain.DictationState.Recording:
@@ -2574,6 +2616,12 @@ public sealed class TrayContext : ApplicationContext
     /// <summary>识别结果：成功显示「已输入」并自动消失；失败显示原因并兜底剪贴板。</summary>
     private void OnDictationCompleted(VoiceInput.Application.DictationOutcome outcome)
     {
+        // 批注会话内：交给覆盖层处理（写入当前标记说明 / 提示没识别出内容），不走全局指示器与剪贴板兜底
+        if (_annotation?.IsNoteSessionActive == true)
+        {
+            _annotation.NotifyVoiceOutcome(outcome.Ok);
+            return;
+        }
         if (outcome.Ok)
         {
             _indicator?.ShowResult(true, "已输入");
@@ -2584,6 +2632,120 @@ public sealed class TrayContext : ApplicationContext
             try { Clipboard.SetDataObject(outcome.Text, true); } catch { /* 剪贴板被占用 */ }
         }
         _indicator?.ShowResult(false, string.IsNullOrEmpty(outcome.Reason) ? "没识别出内容" : outcome.Reason, 2200);
+    }
+
+    // ───────────────────────────── 屏幕批注（FR-61） ─────────────────────────────
+
+    /// <summary>装配屏幕批注控制器（FR-61；只建一次，内部线程与全局热键由控制器自己管理）。</summary>
+    private void StartScreenAnnotation()
+    {
+        try
+        {
+            StopScreenAnnotation();
+            _annotation = new ScreenAnnotation.Application.ScreenAnnotationController(
+                _settings,
+                Log,
+                (title, text) => Notify(title, text),
+                () => _dictation is not null && (_modelStore?.IsReady ?? false),
+                () => _dictation?.OnGesture(new VoiceInput.Domain.VoiceGesture(VoiceInput.Domain.VoiceGestureKind.MiddleLongPressStart, TimeSpan.Zero)),
+                StopAnnotationVoice,
+                gesture => _dictation?.OnGesture(gesture));
+            Log($"屏幕批注已启动：热键={_settings.ScreenAnnotationHotkey} 保存目录={_settings.ResolvedScreenAnnotationDir} "
+                + $"自动清理天数={_settings.ScreenAnnotationAutoCleanDays} 语音写说明={_settings.ScreenAnnotationVoiceNoteEnabled}");
+        }
+        catch (Exception ex)
+        {
+            Log($"屏幕批注启动失败：{ex.GetType().Name}: {ex.Message}");
+            Notify("屏幕批注不可用", ex.Message);
+        }
+    }
+
+    /// <summary>释放屏幕批注控制器（幂等；热键与独立 STA 线程由控制器自己收尾）。</summary>
+    private void StopScreenAnnotation()
+    {
+        var controller = _annotation;
+        _annotation = null;
+        try { controller?.Dispose(); } catch (Exception ex) { Log($"屏幕批注释放异常：{ex.GetType().Name}: {ex.Message}"); }
+        var materials = _materialsForm;
+        _materialsForm = null;
+        try { materials?.Close(); materials?.Dispose(); } catch { /* 退出路径忽略 */ }
+        var settings = _settingsForm;
+        _settingsForm = null;
+        try { settings?.Close(); settings?.Dispose(); } catch { /* 同上 */ }
+    }
+
+    /// <summary>批注会话收尾时清理未完成的说话：录音中就丢弃，其余情况按正常松手处理。</summary>
+    private void StopAnnotationVoice()
+    {
+        var dictation = _dictation;
+        if (dictation is null)
+        {
+            return;
+        }
+        if (dictation.State == VoiceInput.Domain.DictationState.Recording)
+        {
+            dictation.CancelRecording();
+            return;
+        }
+        dictation.OnGesture(new VoiceInput.Domain.VoiceGesture(VoiceInput.Domain.VoiceGestureKind.MiddlePressEnd, TimeSpan.Zero));
+    }
+
+    /// <summary>打开「批注素材」窗口（列表 / 预览 / 清空）。</summary>
+    private void ShowAnnotationMaterials()
+    {
+        try
+        {
+            if (_materialsForm is null || _materialsForm.IsDisposed)
+            {
+                var store = new ScreenAnnotation.Infrastructure.AnnotationStore(_settings);
+                _materialsForm = new ScreenAnnotation.Infrastructure.AnnotationMaterialsForm(
+                    store,
+                    dir => OpenFolder(dir),
+                    () => store.Clear(),
+                    doc => OpenFolder(store.DocumentDir(doc.Id)));
+            }
+            _materialsForm.RefreshList();
+            _materialsForm.Show();
+            _materialsForm.Activate();
+        }
+        catch (Exception ex)
+        {
+            Log($"打开批注素材失败：{ex.GetType().Name}: {ex.Message}");
+            Notify("屏幕批注", "打开批注素材失败");
+        }
+    }
+
+    /// <summary>打开「屏幕批注设置」窗口（热键 / 保存位置 / 自动清理 / 语音写说明）。</summary>
+    private void ShowAnnotationSettings()
+    {
+        try
+        {
+            if (_settingsForm is null || _settingsForm.IsDisposed)
+            {
+                _settingsForm = new ScreenAnnotation.Infrastructure.AnnotationSettingsForm(
+                    _settings,
+                    OnAnnotationSettingsSaved,
+                    dir => OpenFolder(dir));
+            }
+            _settingsForm.Show();
+            _settingsForm.Activate();
+        }
+        catch (Exception ex)
+        {
+            Log($"打开批注设置失败：{ex.GetType().Name}: {ex.Message}");
+            Notify("屏幕批注", "打开批注设置失败");
+        }
+    }
+
+    /// <summary>批注设置保存后：刷新热键注册与托盘菜单文案。</summary>
+    private void OnAnnotationSettingsSaved()
+    {
+        _annotation?.RefreshHotkey();
+        _annoRegionItem.Text = string.IsNullOrWhiteSpace(_settings.ScreenAnnotationHotkey)
+            ? "屏幕批注：区域截图"
+            : $"屏幕批注：区域截图（{_settings.ScreenAnnotationHotkey}）";
+        Log($"屏幕批注设置已保存：热键={_settings.ScreenAnnotationHotkey} 保存目录={_settings.ResolvedScreenAnnotationDir} "
+            + $"自动清理天数={_settings.ScreenAnnotationAutoCleanDays} 语音写说明={_settings.ScreenAnnotationVoiceNoteEnabled}");
     }
 
     /// <summary>当前是否以 MSIX 打包形态运行（该形态下语音不可用）。</summary>
@@ -4141,6 +4303,7 @@ public sealed class TrayContext : ApplicationContext
         }
         _discovery.Dispose();
         StopLocalSend(); // 先关 LocalSend 端口，再放其它资源
+        StopScreenAnnotation(); // 关批注遮罩/热键线程；再停语音，避免回调打到已释放对象
         _clipboardMonitor?.Dispose();
         _clipboardMonitor = null;
         _relay?.Dispose();
