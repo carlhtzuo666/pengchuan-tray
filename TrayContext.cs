@@ -368,6 +368,8 @@ public sealed class TrayContext : ApplicationContext
     private readonly ToolStripMenuItem _annoSettingsItem;
     /// <summary>批注素材 / 批注设置窗口（托盘线程持有，避免被 GC 回收）</summary>
     private ScreenAnnotation.Infrastructure.AnnotationMaterialsForm? _materialsForm;
+    /// <summary>批注素材浮动托盘（收起 260×48 / 展开 320×360；托盘线程持有）</summary>
+    private ScreenAnnotation.Infrastructure.AnnotationMaterialsTrayForm? _materialsTray;
     private ScreenAnnotation.Infrastructure.AnnotationSettingsForm? _settingsForm;
     /** 状态外化：只读状态行（手机/中继/健康度），不可点击 */
     private readonly ToolStripMenuItem _healthItem;
@@ -2669,6 +2671,9 @@ public sealed class TrayContext : ApplicationContext
         var materials = _materialsForm;
         _materialsForm = null;
         try { materials?.Close(); materials?.Dispose(); } catch { /* 退出路径忽略 */ }
+        var tray = _materialsTray;
+        _materialsTray = null;
+        try { tray?.Close(); tray?.Dispose(); } catch { /* 退出路径忽略 */ }
         var settings = _settingsForm;
         _settingsForm = null;
         try { settings?.Close(); settings?.Dispose(); } catch { /* 同上 */ }
@@ -2690,28 +2695,80 @@ public sealed class TrayContext : ApplicationContext
         dictation.OnGesture(new VoiceInput.Domain.VoiceGesture(VoiceInput.Domain.VoiceGestureKind.MiddlePressEnd, TimeSpan.Zero));
     }
 
-    /// <summary>打开「批注素材」窗口（列表 / 预览 / 清空）。</summary>
+    /// <summary>打开「批注素材」浮动托盘（收起 260×48 / 展开 320×360）；「+」与「预览」再打开列表窗。</summary>
     private void ShowAnnotationMaterials()
+    {
+        try
+        {
+            if (_materialsTray is null || _materialsTray.IsDisposed)
+            {
+                var store = new ScreenAnnotation.Infrastructure.AnnotationStore(_settings);
+                _materialsTray = new ScreenAnnotation.Infrastructure.AnnotationMaterialsTrayForm(
+                    store,
+                    doc => ShowAnnotationMaterialsList(doc, store),
+                    (title, text) => Notify(title, text),
+                    Log,
+                    RefreshAnnotationMaterialsViews);
+            }
+            _materialsTray.ShowTray();
+            Log("屏幕批注: 已显示批注素材托盘");
+        }
+        catch (Exception ex)
+        {
+            Log($"打开批注素材托盘失败：{ex.GetType().Name}: {ex.Message}");
+            Notify("屏幕批注", "打开批注素材失败");
+        }
+    }
+
+    /// <summary>打开「批注素材」列表窗（左侧列表 + 右侧预览 + 复制/打包/删除/拖出）；doc 非空时选中该条。</summary>
+    private void ShowAnnotationMaterialsList(
+        ScreenAnnotation.Domain.AnnotationDocument? doc,
+        ScreenAnnotation.Infrastructure.AnnotationStore store)
     {
         try
         {
             if (_materialsForm is null || _materialsForm.IsDisposed)
             {
-                var store = new ScreenAnnotation.Infrastructure.AnnotationStore(_settings);
                 _materialsForm = new ScreenAnnotation.Infrastructure.AnnotationMaterialsForm(
                     store,
                     dir => OpenFolder(dir),
-                    () => store.Clear(),
-                    doc => OpenFolder(store.DocumentDir(doc.Id)));
+                    () =>
+                    {
+                        store.Clear();
+                        RefreshAnnotationMaterialsViews();
+                    },
+                    (title, text) => Notify(title, text),
+                    RefreshAnnotationMaterialsViews,
+                    Log);
             }
-            _materialsForm.RefreshList();
+            _materialsForm.RefreshList(doc?.Id);
             _materialsForm.Show();
             _materialsForm.Activate();
         }
         catch (Exception ex)
         {
-            Log($"打开批注素材失败：{ex.GetType().Name}: {ex.Message}");
+            Log($"打开批注素材列表失败：{ex.GetType().Name}: {ex.Message}");
             Notify("屏幕批注", "打开批注素材失败");
+        }
+    }
+
+    /// <summary>素材删除/清空后，刷新已打开的列表窗与浮动托盘。</summary>
+    private void RefreshAnnotationMaterialsViews()
+    {
+        try
+        {
+            if (_materialsForm is not null && !_materialsForm.IsDisposed)
+            {
+                _materialsForm.RefreshList();
+            }
+            if (_materialsTray is not null && !_materialsTray.IsDisposed)
+            {
+                _materialsTray.RefreshDocs();
+            }
+        }
+        catch (Exception ex)
+        {
+            Log($"刷新批注素材视图异常：{ex.GetType().Name}: {ex.Message}");
         }
     }
 
@@ -2744,6 +2801,13 @@ public sealed class TrayContext : ApplicationContext
         _annoRegionItem.Text = string.IsNullOrWhiteSpace(_settings.ScreenAnnotationHotkey)
             ? "屏幕批注：区域截图"
             : $"屏幕批注：区域截图（{_settings.ScreenAnnotationHotkey}）";
+        // 保存目录可能变化：关掉旧的素材窗/托盘，下次打开按新目录重建
+        var materials = _materialsForm;
+        _materialsForm = null;
+        try { materials?.Close(); materials?.Dispose(); } catch { /* 忽略 */ }
+        var tray = _materialsTray;
+        _materialsTray = null;
+        try { tray?.Close(); tray?.Dispose(); } catch { /* 忽略 */ }
         Log($"屏幕批注设置已保存：热键={_settings.ScreenAnnotationHotkey} 保存目录={_settings.ResolvedScreenAnnotationDir} "
             + $"自动清理天数={_settings.ScreenAnnotationAutoCleanDays} 语音写说明={_settings.ScreenAnnotationVoiceNoteEnabled}");
     }

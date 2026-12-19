@@ -7,26 +7,32 @@ using PengchuanTray.ScreenAnnotation.Domain;
 namespace PengchuanTray.ScreenAnnotation.Infrastructure;
 
 /// <summary>
-/// 素材抽屉（UI 规范 v1 §⑧）：托盘菜单「批注素材」弹出的列表窗口，240px 左右贴近托盘；
-/// 全部素材按时间倒序，顶部为当前选中素材的说明预览区，底部有「素材文件夹」「清空素材」。
-/// 只创建一次（隐藏复用），显示时刷新；浅色外观。窗口位置留在可用屏内。
+/// 素材列表窗（UI 规范 v1 §⑥⑦ 补全）：托盘菜单/浮动托盘的「+」或「预览」打开；左侧按时间倒序列出全部素材，
+/// 右侧预览当前素材（原图 + 标记说明列表 + 底部「复制图片」「复制说明」「打包 zip」「删除该条」）；
+/// 行或预览区右键菜单（预览／复制图片／复制说明／打包 zip／删除该张／清空全部）；行内按住拖出即 DoDragDrop(FileDrop)。
+/// 清空沿用底部确认气泡（「确认清空？」→「清空」）。只创建一次（隐藏复用），显示时刷新；浅色外观。
 /// </summary>
 internal sealed class AnnotationMaterialsForm : Form
 {
-    private const int WindowWidth = 360;
+    private const int WindowWidth = 600;
     private const int WindowHeight = 520;
-    private const int ListWidth = 150;
+    private const int ListWidth = 200;
     private const int RowHeight = 56;
     private const int ThumbW = 120;
     private const int ThumbH = 68;
     private const int HeaderHeight = 28;
     private const int FooterHeight = 40;
     private const int PreviewMinHeight = 120;
+    private const int ActionButtonW = 80;
+    private const int ActionButtonH = 28;
+    private const int DragThresholdSq = 6 * 6;
 
     private readonly AnnotationStore _store;
     private readonly Action<string> _onOpenSavedDir;
     private readonly Action _onCleared;
-    private readonly Action<AnnotationDocument> _previewRequested;
+    private readonly Action<string, string>? _notify;
+    private readonly Action? _onChanged;
+    private readonly Action<string>? _log;
     private readonly Font _font = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 13f);
     private readonly Font _fontSmall = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 12f);
     private readonly Font _fontTitle = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 14f, FontStyle.Bold);
@@ -38,7 +44,14 @@ internal sealed class AnnotationMaterialsForm : Form
     private RectangleF _folderRect;
     private RectangleF _clearRect;
     private RectangleF _clearConfirmRect;
+    private RectangleF _copyImgRect;
+    private RectangleF _copyNoteRect;
+    private RectangleF _zipRect;
+    private RectangleF _deleteRect;
     private bool _clearConfirm;
+    // 行内拖出：按下时记起点，拖动超过阈值才启动 DoDragDrop（拖出给桌面/聊天窗）
+    private int _dragIndex = -1;
+    private Point _dragStart;
 
     private static readonly Color BgColor = Color.FromArgb(247, 249, 252);
     private static readonly Color CardColor = Color.White;
@@ -46,12 +59,20 @@ internal sealed class AnnotationMaterialsForm : Form
     private static readonly Color SubColor = Color.FromArgb(110, 122, 138);
     private static readonly Color Accent = Color.FromArgb(46, 160, 110);
 
-    public AnnotationMaterialsForm(AnnotationStore store, Action<string> onOpenSavedDir, Action onCleared, Action<AnnotationDocument> previewRequested)
+    public AnnotationMaterialsForm(
+        AnnotationStore store,
+        Action<string> onOpenSavedDir,
+        Action onCleared,
+        Action<string, string>? notify = null,
+        Action? onChanged = null,
+        Action<string>? log = null)
     {
         _store = store;
         _onOpenSavedDir = onOpenSavedDir;
         _onCleared = onCleared;
-        _previewRequested = previewRequested;
+        _notify = notify;
+        _onChanged = onChanged;
+        _log = log;
 
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.FixedSingle;
@@ -68,13 +89,21 @@ internal sealed class AnnotationMaterialsForm : Form
         MinimumSize = new Size(320, 360);
     }
 
-    /// <summary>刷新素材列表并选中第一条；窗口已显示时保持位置。</summary>
-    public void RefreshList()
+    /// <summary>刷新素材列表；selectId 命中时选中该条，否则保留原选中（失效则选第一条）。</summary>
+    public void RefreshList(string? selectId = null)
     {
+        var keepId = !string.IsNullOrEmpty(selectId)
+            ? selectId
+            : (_selected >= 0 && _selected < _docs.Count ? _docs[_selected].Id : null);
         _docs.Clear();
         _docs.AddRange(_store.List());
-        _selected = _docs.Count > 0 ? 0 : -1;
-        _scrollRows = 0;
+        _selected = _docs.Count == 0 ? -1 : Math.Max(0, _docs.FindIndex(d => d.Id == keepId));
+        if (_selected < 0 && _docs.Count > 0)
+        {
+            _selected = 0;
+        }
+        var visible = Math.Max(1, (int)((ClientSize.Height - HeaderHeight - FooterHeight - 12) / (double)RowHeight));
+        _scrollRows = _selected >= visible ? _selected - visible + 1 : 0;
         _clearConfirm = false;
         Invalidate();
     }
@@ -104,7 +133,8 @@ internal sealed class AnnotationMaterialsForm : Form
 
     private float PreviewHeight => Math.Max(PreviewMinHeight, ClientSize.Height - HeaderHeight - FooterHeight - 16);
 
-    private void Layout()
+    /// <summary>重新计算列表行、底部按钮与预览区操作按钮的命中矩形。</summary>
+    private void LayoutControls()
     {
         _rows.Clear();
         var listH = ClientSize.Height - HeaderHeight - FooterHeight - 12;
@@ -118,6 +148,14 @@ internal sealed class AnnotationMaterialsForm : Form
         _folderRect = new RectangleF(12f, ClientSize.Height - FooterHeight + 4f, 124f, 30f);
         _clearRect = new RectangleF(146f, ClientSize.Height - FooterHeight + 4f, 96f, 30f);
         _clearConfirmRect = new RectangleF(246f, ClientSize.Height - FooterHeight + 4f, 100f, 30f);
+
+        // 预览区底部操作按钮：复制图片 / 复制说明 / 打包 zip / 删除该条
+        var by = ClientSize.Height - FooterHeight - 8f - ActionButtonH - 4f;
+        var bx = ListWidth + 29f;
+        _copyImgRect = new RectangleF(bx, by, ActionButtonW, ActionButtonH);
+        _copyNoteRect = new RectangleF(bx + ActionButtonW + 6f, by, ActionButtonW, ActionButtonH);
+        _zipRect = new RectangleF(bx + (ActionButtonW + 6f) * 2, by, ActionButtonW, ActionButtonH);
+        _deleteRect = new RectangleF(bx + (ActionButtonW + 6f) * 3, by, ActionButtonW, ActionButtonH);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -125,7 +163,7 @@ internal sealed class AnnotationMaterialsForm : Form
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-        Layout();
+        LayoutControls();
         g.Clear(BgColor);
         // 顶部标题
         var title = _docs.Count == 0 ? "批注素材" : $"批注素材 · 共 {_docs.Count} 条";
@@ -167,7 +205,7 @@ internal sealed class AnnotationMaterialsForm : Form
         }
 
         // 右侧预览
-        var previewRect = new RectangleF(ListWidth + 24f, HeaderHeight, ClientSize.Width - ListWidth - 36f, ClientSize.Height - HeaderHeight - FooterHeight - 8f);
+        var previewRect = new RectangleF(ListWidth + 24f, HeaderHeight, Math.Max(10f, ClientSize.Width - ListWidth - 36f), ClientSize.Height - HeaderHeight - FooterHeight - 8f);
         using (var card = new SolidBrush(CardColor))
         {
             using var path = AnnotationTheme.RoundPath(previewRect, 6f);
@@ -176,6 +214,7 @@ internal sealed class AnnotationMaterialsForm : Form
         if (_selected >= 0 && _selected < _docs.Count)
         {
             DrawPreview(g, previewRect, _docs[_selected]);
+            DrawPreviewActions(g);
         }
         else
         {
@@ -198,6 +237,20 @@ internal sealed class AnnotationMaterialsForm : Form
         }
     }
 
+    /// <summary>预览区底部四个操作按钮（仅选中素材时绘制）。</summary>
+    private void DrawPreviewActions(Graphics g)
+    {
+        var normalBg = Color.FromArgb(236, 240, 246);
+        AnnotationTheme.FillRound(g, _copyImgRect, 5f, normalBg);
+        AnnotationTheme.DrawTextCentered(g, "复制图片", _fontSmall, TextColor, _copyImgRect);
+        AnnotationTheme.FillRound(g, _copyNoteRect, 5f, normalBg);
+        AnnotationTheme.DrawTextCentered(g, "复制说明", _fontSmall, TextColor, _copyNoteRect);
+        AnnotationTheme.FillRound(g, _zipRect, 5f, normalBg);
+        AnnotationTheme.DrawTextCentered(g, "打包 zip", _fontSmall, TextColor, _zipRect);
+        AnnotationTheme.FillRound(g, _deleteRect, 5f, Color.FromArgb(253, 235, 235));
+        AnnotationTheme.DrawTextCentered(g, "删除该条", _fontSmall, AnnotationTheme.Red, _deleteRect);
+    }
+
     private void DrawPreview(Graphics g, RectangleF rect, AnnotationDocument doc)
     {
         var y = rect.Y + 10f;
@@ -209,7 +262,7 @@ internal sealed class AnnotationMaterialsForm : Form
         var originalPath = Path.Combine(_store.DocumentDir(doc.Id), doc.OriginalPath);
         var boxW = rect.Width - 24f;
         var boxH = Math.Max(60f, Math.Min(rect.Height * 0.36f, 180f));
-        using (var original = LoadBitmap(originalPath))
+        using (var original = AnnotationExport.LoadBitmap(originalPath))
         {
             if (original is not null)
             {
@@ -220,10 +273,11 @@ internal sealed class AnnotationMaterialsForm : Form
             }
         }
         y += boxH + 10f;
-        // 标记说明列表
+        // 标记说明列表（给底部操作按钮留出空间）
+        var noteBottom = rect.Bottom - ActionButtonH - 12f;
         foreach (var mark in doc.Marks)
         {
-            if (y + 24f > rect.Bottom - 6f)
+            if (y + 24f > noteBottom)
             {
                 break;
             }
@@ -243,7 +297,7 @@ internal sealed class AnnotationMaterialsForm : Form
         {
             var name = doc.Marks.Count > 0 ? doc.Marks[0].CropPath ?? doc.OriginalPath : doc.OriginalPath;
             var path = Path.Combine(_store.DocumentDir(doc.Id), name);
-            using var source = LoadBitmap(path);
+            using var source = AnnotationExport.LoadBitmap(path);
             if (source is null)
             {
                 return null;
@@ -264,34 +318,32 @@ internal sealed class AnnotationMaterialsForm : Form
         }
     }
 
-    /// <summary>按路径读一张位图（读时复制到内存，避免文件被占用）。失败返回 null。</summary>
-    private static Bitmap? LoadBitmap(string path)
-    {
-        try
-        {
-            if (!File.Exists(path))
-            {
-                return null;
-            }
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            using var tmp = new Bitmap(fs);
-            return new Bitmap(tmp);
-        }
-        catch
-        {
-            return null;
-        }
-    }
+    private AnnotationDocument? SelectedDoc => _selected >= 0 && _selected < _docs.Count ? _docs[_selected] : null;
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        LayoutControls();
+        var p = e.Location;
+        var hit = HitRow(p);
+        if (e.Button == MouseButtons.Right)
+        {
+            if (hit >= 0)
+            {
+                _selected = hit;
+                Invalidate();
+                ShowContextMenu(p);
+            }
+            else if (_docs.Count > 0 && IsInPreview(p))
+            {
+                ShowContextMenu(p);
+            }
+            return;
+        }
         if (e.Button != MouseButtons.Left)
         {
             return;
         }
-        Layout();
-        var p = e.Location;
         if (_clearConfirm)
         {
             if (_clearConfirmRect.Contains(p))
@@ -308,16 +360,38 @@ internal sealed class AnnotationMaterialsForm : Form
                 return;
             }
         }
-        foreach (var (index, rect) in _rows)
+        if (hit >= 0)
         {
-            if (rect.Contains(p))
+            _selected = hit;
+            _clearConfirm = false;
+            _dragIndex = hit;
+            _dragStart = p;
+            Invalidate();
+            return;
+        }
+        if (_selected >= 0 && _docs.Count > 0)
+        {
+            if (_copyImgRect.Contains(p))
             {
-                _selected = index;
-                _clearConfirm = false;
-                Invalidate();
-                if (e.Clicks == 2 && index >= 0 && index < _docs.Count)
+                CopyImageFor(_selected);
+                return;
+            }
+            if (_copyNoteRect.Contains(p))
+            {
+                CopyNoteFor(_selected);
+                return;
+            }
+            if (_zipRect.Contains(p))
+            {
+                CopyZipFor(_selected);
+                return;
+            }
+            if (_deleteRect.Contains(p))
+            {
+                var doc = SelectedDoc;
+                if (doc is not null)
                 {
-                    _previewRequested(_docs[index]);
+                    ConfirmDelete(doc);
                 }
                 return;
             }
@@ -336,6 +410,176 @@ internal sealed class AnnotationMaterialsForm : Form
             _clearConfirm = true;
             Invalidate();
             return;
+        }
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (_dragIndex < 0 || (Control.MouseButtons & MouseButtons.Left) == 0)
+        {
+            return;
+        }
+        var dx = e.X - _dragStart.X;
+        var dy = e.Y - _dragStart.Y;
+        if (dx * dx + dy * dy < DragThresholdSq)
+        {
+            return;
+        }
+        var index = _dragIndex;
+        _dragIndex = -1;
+        if (index < 0 || index >= _docs.Count)
+        {
+            return;
+        }
+        var data = AnnotationExport.BuildDragData(_store, _docs[index]);
+        if (data is null)
+        {
+            return;
+        }
+        try
+        {
+            DoDragDrop(data, DragDropEffects.Copy);
+            _log?.Invoke($"批注素材: 已拖出 {_docs[index].Id}");
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"批注素材: 拖出失败 {ex.Message}");
+        }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        _dragIndex = -1;
+    }
+
+    private int HitRow(Point p)
+    {
+        foreach (var (index, rect) in _rows)
+        {
+            if (rect.Contains(p))
+            {
+                return index;
+            }
+        }
+        return -1;
+    }
+
+    private bool IsInPreview(Point p)
+    {
+        var previewRect = new RectangleF(ListWidth + 24f, HeaderHeight, Math.Max(10f, ClientSize.Width - ListWidth - 36f), ClientSize.Height - HeaderHeight - FooterHeight - 8f);
+        return previewRect.Contains(p);
+    }
+
+    /// <summary>右键菜单（规范 ⑥ 逐字：预览／复制图片／复制说明／删除该张／清空全部；另加 打包 zip 兜底）。</summary>
+    private void ShowContextMenu(Point location)
+    {
+        var doc = SelectedDoc;
+        var menu = new ContextMenuStrip();
+        menu.Items.Add(new ToolStripMenuItem("预览", null, (_, _) => Invalidate()) { Enabled = doc is not null });
+        menu.Items.Add(new ToolStripMenuItem("复制图片", null, (_, _) => CopyImageFor(_selected)) { Enabled = doc is not null });
+        menu.Items.Add(new ToolStripMenuItem("复制说明", null, (_, _) => CopyNoteFor(_selected)) { Enabled = doc is not null });
+        menu.Items.Add(new ToolStripMenuItem("打包 zip", null, (_, _) => CopyZipFor(_selected)) { Enabled = doc is not null });
+        menu.Items.Add(new ToolStripMenuItem("删除该张", null, (_, _) =>
+        {
+            var target = SelectedDoc;
+            if (target is not null)
+            {
+                ConfirmDelete(target);
+            }
+        }) { Enabled = doc is not null });
+        menu.Items.Add(new ToolStripMenuItem("清空全部", null, (_, _) =>
+        {
+            if (_docs.Count > 0)
+            {
+                _clearConfirm = true;
+                Invalidate();
+            }
+        }) { Enabled = _docs.Count > 0 });
+        menu.Show(this, location);
+    }
+
+    private void CopyImageFor(int index)
+    {
+        if (index < 0 || index >= _docs.Count)
+        {
+            return;
+        }
+        var doc = _docs[index];
+        if (AnnotationExport.CopyImage(_store, doc))
+        {
+            _log?.Invoke($"批注素材: 已复制图片 {doc.Id}");
+        }
+        else
+        {
+            NotifyCopyFailed();
+        }
+    }
+
+    private void CopyNoteFor(int index)
+    {
+        if (index < 0 || index >= _docs.Count)
+        {
+            return;
+        }
+        var doc = _docs[index];
+        if (AnnotationExport.CopyNote(_store, doc))
+        {
+            _log?.Invoke($"批注素材: 已复制说明 {doc.Id}");
+        }
+        else
+        {
+            NotifyCopyFailed();
+        }
+    }
+
+    private void CopyZipFor(int index)
+    {
+        if (index < 0 || index >= _docs.Count)
+        {
+            return;
+        }
+        var doc = _docs[index];
+        if (AnnotationExport.CopyZip(_store, doc, out var zipPath))
+        {
+            _log?.Invoke($"批注素材: 已打包 zip {zipPath}");
+        }
+        else
+        {
+            NotifyCopyFailed();
+        }
+    }
+
+    private void NotifyCopyFailed()
+    {
+        if (_notify is not null)
+        {
+            _notify("复制失败", "剪贴板被其他程序占用，请稍后重试。");
+        }
+        else
+        {
+            _log?.Invoke("批注素材: 复制失败（剪贴板被占用）");
+        }
+    }
+
+    private void ConfirmDelete(AnnotationDocument doc)
+    {
+        var dir = _store.DocumentDir(doc.Id);
+        if (!AnnotationConfirmDialog.Ask(this, "删除该批注素材？", $"将删除 {dir} 及其中全部文件。", "删除"))
+        {
+            return;
+        }
+        try
+        {
+            _store.Delete(doc.Id);
+            RefreshList();
+            _onChanged?.Invoke();
+            _log?.Invoke($"批注素材: 已删除 {doc.Id}");
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"批注素材: 删除失败 {ex.Message}");
         }
     }
 
