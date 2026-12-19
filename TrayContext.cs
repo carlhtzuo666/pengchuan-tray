@@ -2215,6 +2215,18 @@ public sealed class TrayContext : ApplicationContext
                 _remoteLastSeenUtc = DateTime.UtcNow;
             }
             var actOk = RemoteInput.Execute(cmd);
+            // FR-57：控制类动作（应用列表/切焦点）在局域网通道也必须进入与中继一致的处理器；
+            // 且不能走输入注入，否则 RemoteInput.Execute 会以未知动作返回 false 且手机收不到结果帧。
+            if (cmd.Act == MouseProtocol.RemoteActApps)
+            {
+                var payload = RemoteApps.BuildAppListJson();
+                actOk = _relay?.SendRemoteReply(MouseProtocol.RemoteActAppsResult, "ok", payload) == true;
+            }
+            else if (cmd.Act == MouseProtocol.RemoteActFocus)
+            {
+                var focusResult = RemoteApps.FocusWindow(cmd.Key);
+                actOk = _relay?.SendRemoteReply(MouseProtocol.RemoteActFocusResult, focusResult.Status, focusResult.Message) == true;
+            }
             // 记录拖拽按下状态：中继断开/关闭开关时若仍按下，需要补发左键抬起
             if (cmd.Act == MouseProtocol.RemoteActDown)
             {
