@@ -42,6 +42,14 @@ internal static class MouseProtocol
     public const string RemoteActUp = "up";
     /// <summary>手机查询电脑当前遥控状态（仅查询、不执行任何本机动作，用于遥控页状态机）</summary>
     public const string RemoteActPing = "ping";
+    /// <summary>手机请求电脑可见顶层窗口应用列表（FR-57，2026-12-19 新增；不注入输入）</summary>
+    public const string RemoteActApps = "apps";
+    /// <summary>手机请求把指定窗口切到前台（FR-57，2026-12-19 新增；key 为窗口句柄十六进制）</summary>
+    public const string RemoteActFocus = "focus";
+    /// <summary>电脑 → 手机：应用列表回复（沿用 kind=remote，text 为紧凑 JSON，key 为 ok/fail）</summary>
+    public const string RemoteActAppsResult = "apps_result";
+    /// <summary>电脑 → 手机：切焦点结果（沿用 kind=remote，key 为 ok/uipi/fail，text 为应用名）</summary>
+    public const string RemoteActFocusResult = "focus_result";
 
     // ---- 遥控状态回执帧（电脑 → 手机，2026-12-16 新增）----
     /// <summary>

@@ -3284,6 +3284,28 @@ public sealed class TrayContext : ApplicationContext
             _relay.RemoteStateProvider = () => (CurrentRemoteState(), Environment.MachineName);
             // 已验签的遥控页心跳：托盘刷新连接状态行/断开菜单（后台线程写时间戳，Tick 在 UI 线程读取）
             _relay.OnRemoteActive = () => { _remoteLastSeenUtc = DateTime.UtcNow; };
+            // FR-57 控制类动作（2026-12-19）：应用列表枚举与一键切焦点。
+            // 已由 MouseRelayClient 验签；这里封送 UI 线程后处理并主动回一帧结果给手机。
+            _relay.OnRemoteRequest = (act, key, _text) =>
+            {
+                RunOnUi(() =>
+                {
+                    if (_exiting)
+                    {
+                        return;
+                    }
+                    if (act == MouseProtocol.RemoteActApps)
+                    {
+                        var payload = RemoteApps.BuildAppListJson();
+                        _relay?.SendRemoteReply(MouseProtocol.RemoteActAppsResult, "ok", payload);
+                    }
+                    else if (act == MouseProtocol.RemoteActFocus)
+                    {
+                        var result = RemoteApps.FocusWindow(key);
+                        _relay?.SendRemoteReply(MouseProtocol.RemoteActFocusResult, result.Status, result.Message);
+                    }
+                });
+            };
             // OnConnected / OnPhoneOnline 都用 ForcePref：这两个时机都是「新对端刚接入、
             // 还不知道当前通道偏好」，必须无条件发一次，不能被去重逻辑跳过。
             _relay.OnConnected = () => _relay?.ForcePref(_discovery.Current is not null);

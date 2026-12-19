@@ -101,6 +101,12 @@ public sealed class MouseRelayClient : IDisposable
     /// </summary>
     public Action? OnRemoteActive { get; set; }
 
+    /// <summary>
+    /// 已验签的遥控功能请求回调（FR-57，2026-12-19）：参数 (act, key, text)。
+    /// 仅用于不走输入注入的控制类动作（apps/focus），后台线程回调，调用方需自行封送 UI。
+    /// </summary>
+    public Action<string, string, string>? OnRemoteRequest { get; set; }
+
     /// <param name="room">房间号 = 本机 PcQrId（手机扫码后入同一房间）</param>
     /// <param name="relayUrl">中继 WebSocket 地址（settings.json 的 relayUrl，默认值见 AppSettings）</param>
     /// <param name="onMouse">收到手机触控板指令的回调（在后台线程执行，调用方需自行封送）</param>
@@ -505,6 +511,18 @@ public sealed class MouseRelayClient : IDisposable
                 // 端到端时延采样统一在 TrayContext.ExecuteMouseCommand 里做（中继与局域网共用一处），
                 // 这里只负责透传 rTs 供其记录；口径为「手机发帧时间戳 → 托盘收到并准备注入」，含双端时钟差。
                 var rTs = root.TryGetProperty("ts", out var rtsEl) && rtsEl.TryGetInt64(out var rtsv) ? rtsv : 0;
+                // FR-57 控制类动作：只请求数据/切焦点，绝不注入输入；交给托盘在 UI 线程处理并回帧
+                if (rAct == MouseProtocol.RemoteActApps || rAct == MouseProtocol.RemoteActFocus)
+                {
+                    var handler = OnRemoteRequest;
+                    if (handler is null)
+                    {
+                        _log($"[遥控] 收到 {rAct} 请求但无处理回调，丢弃");
+                        return;
+                    }
+                    handler.Invoke(rAct, rKey, rText);
+                    return;
+                }
                 // 中继路径已在本函数内验签（VerifyRemote），构造时标记 Verified=true
                 _onMouse(new RemoteMouse(MouseProtocol.KindRemote, rActive, rDx, rDy, rClicks, rAct, rText, rKey, rMods, rScroll, true, 0, rTs, string.Empty));
                 return;
@@ -631,6 +649,34 @@ public sealed class MouseRelayClient : IDisposable
             pcName = pcName ?? string.Empty,
             ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         });
+    }
+
+    /// <summary>
+    /// 经中继向手机回一帧遥控功能结果（FR-57，2026-12-19）：沿用 kind=remote，act 区分结果类型。
+    /// 中继单帧上限 8192 字节：序列化后超 8000 字节直接丢弃并记日志，绝不发送必然被拒的大帧。
+    /// </summary>
+    public bool SendRemoteReply(string act, string key, string text)
+    {
+        if (!IsConnected || string.IsNullOrEmpty(act))
+        {
+            return false;
+        }
+        var frame = new
+        {
+            kind = MouseProtocol.KindRemote,
+            act,
+            key = key ?? string.Empty,
+            text = text ?? string.Empty,
+            ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        };
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(frame);
+        if (bytes.Length > 8000)
+        {
+            _log($"[遥控] 回复帧 {act} 过大 bytes={bytes.Length}（上限 8000），丢弃");
+            return false;
+        }
+        _ = SendAsync(frame);
+        return true;
     }
 
     private async Task SendAsync(object frame)    {
