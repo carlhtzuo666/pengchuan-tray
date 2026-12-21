@@ -1407,6 +1407,8 @@ public sealed class TrayContext : ApplicationContext
                     var entered = !clip.Enter || TextInjector.PressEnter();
                     if (typed && entered)
                     {
+                        // 一键回输入框：文字成功键入后记忆目标窗口与输入光标位置
+                        InputReturnTarget.Record();
                         Notify(clip.Enter ? "已输入并回车" : "文字已输入到当前输入框",
                             clip.Enter ? "已键入并回车发出" : "已键入，可继续编辑");
                         Log($"已接收文字 id={clip.Id} enter={clip.Enter} 键入成功 target=[{target}]");
@@ -1830,6 +1832,11 @@ public sealed class TrayContext : ApplicationContext
             }
             var typed = TextInjector.TypeText(c.Text);
             var entered = !c.Enter || TextInjector.PressEnter();
+            if (typed && entered)
+            {
+                // 一键回输入框：中继推送路径成功键入后同样记忆目标窗口与光标位置
+                InputReturnTarget.Record();
+            }
             Log($"[推送帧] 键入 typed={typed} entered={entered} target=[{target}]");
         }
         catch (Exception ex)
@@ -2321,6 +2328,11 @@ public sealed class TrayContext : ApplicationContext
             typedOk = TextInjector.TypeText(toAppend);
         }
         _lastTypedText = text;
+        if (delOk && typedOk)
+        {
+            // 一键回输入框：实时同步差分成功后记忆目标窗口与光标位置
+            InputReturnTarget.Record();
+        }
         // 必须记录注入结果：SendInput 会「返回成功但目标应用静默忽略」
         //（典型：目标窗口以管理员权限运行被 UIPI 拦；或没有输入框获得焦点）。
         // 不记这个标志的话，「差分算对了但字没进去」完全看不出来（2026-11-28 踩到）。
@@ -2354,9 +2366,10 @@ public sealed class TrayContext : ApplicationContext
         _mousePolling = true;
         try
         {
-            // 同网带令牌轮询时顺带下发配对密钥与房间号（仅开启遥控时）；密钥绝不写日志
+            // 同网带令牌轮询时始终下发本机当前房间号（rr），手机据此自动匹配电脑身份；
+            // 配对密钥（rk）只在开启遥控时下发。密钥绝不写日志（2026-12-21 自动恢复）。
             var pairKey = _settings.RemoteControlEnabled ? _settings.RemoteControlKey : null;
-            var cmd = await _phone.GetMouseCommandAsync(phone, default, pairKey, _settings.PcQrId);
+            var cmd = await _phone.GetMouseCommandAsync(phone, default, pairKey, EnsureQrId());
             if (cmd is null)
             {
                 return;
@@ -2384,9 +2397,12 @@ public sealed class TrayContext : ApplicationContext
     {
         if (cmd.Kind == MouseProtocol.KindRemote)
         {
+            // 一键回输入框（2026-12-21）：独立 refocus 通道不要求电脑开启遥控配对，
+            // 帧来自手机端队列、经带令牌的 /api/mouse/latest 拉取，与手机端 busy 语义一致。
+            var isRefocus = cmd.Act == MouseProtocol.RemoteActRefocus;
             // 局域网直连帧（未经过中继验签）必须在这里补验签：电脑端需已开启遥控，且用配对密钥校验
             // 序号/时间窗/HMAC/防重放；未授权客户端伪造的 LAN remote 帧一律丢弃（2026-12-17）。
-            if (!cmd.Verified)
+            if (!cmd.Verified && !isRefocus)
             {
                 if (!_settings.RemoteControlEnabled)
                 {
@@ -2413,6 +2429,21 @@ public sealed class TrayContext : ApplicationContext
             {
                 var focusResult = RemoteApps.FocusWindow(cmd.Key);
                 actOk = _relay?.SendRemoteReply(MouseProtocol.RemoteActFocusResult, focusResult.Status, focusResult.Message) == true;
+            }
+            else if (cmd.Act == MouseProtocol.RemoteActRefocus)
+            {
+                // 一键回输入框：局域网通道同样切前台 + 移到记忆点单击，并回执 refocus_result
+                var refocusResult = InputReturnTarget.ReturnToLast();
+                var relayReplied = _relay?.SendRemoteReply(
+                    MouseProtocol.RemoteActRefocusResult, refocusResult.Status, refocusResult.Message) == true;
+                // 中继不在线时经局域网 HTTP 把状态回传给手机（/api/refocus/result）
+                var refocusPhone = ResolvePhone();
+                if (refocusPhone is not null)
+                {
+                    _ = _phone.PostRefocusResultAsync(refocusPhone, refocusResult.Status);
+                }
+                actOk = relayReplied || refocusPhone is not null;
+                Log($"[回焦] 局域网通道 status={refocusResult.Status} detail={refocusResult.Message} relayReply={relayReplied}");
             }
             // 记录拖拽按下状态：中继断开/关闭开关时若仍按下，需要补发左键抬起
             if (cmd.Act == MouseProtocol.RemoteActDown)
@@ -3441,15 +3472,27 @@ public sealed class TrayContext : ApplicationContext
     /// <summary>贴纸 ID 首次使用时生成并持久化：pc_&lt;机器码&gt;_&lt;随机密钥&gt;</summary>
     private string EnsureQrId()
     {
+        // 2026-12-21（未连上电脑自动恢复）：房间号整机唯一——始终以 MachineGuid 派生值为准，
+        // 覆盖历史数据目录（release\framework、release\win-x64 等）各自残留的旧/随机房间号。
+        var stable = AppSettings.DeriveStableQrId();
+        if (stable.Length > 0)
+        {
+            if (_settings.PcQrId != stable)
+            {
+                _settings.PcQrId = stable;
+                _settings.Save();
+            }
+            return stable;
+        }
         if (!string.IsNullOrWhiteSpace(_settings.PcQrId))
         {
             return _settings.PcQrId;
         }
-        // 首次生成也走确定性派生：同一台机器重装/换包身份后房间号不变，
-        // 否则手机会一直入旧房间（2026-12-06 跨网静默失效根因，见 v6 迁移注释）。
-        _settings.PcQrId = AppSettings.DeriveStableQrId();
+        // 极端情况读不到 MachineGuid（注册表被锁等）：退回随机并持久化一次，保证功能不阻塞
+        var random = AppSettings.NewRandomQrId();
+        _settings.PcQrId = random;
         _settings.Save();
-        return _settings.PcQrId;
+        return random;
     }
 
     /// <summary>
@@ -3502,6 +3545,13 @@ public sealed class TrayContext : ApplicationContext
                     {
                         var result = RemoteApps.FocusWindow(key);
                         _relay?.SendRemoteReply(MouseProtocol.RemoteActFocusResult, result.Status, result.Message);
+                    }
+                    else if (act == MouseProtocol.RemoteActRefocus)
+                    {
+                        // 一键回输入框：按记忆回焦并单击，回执 refocus_result（key=ok/no_record/uipi/fail）
+                        var result = InputReturnTarget.ReturnToLast();
+                        var sent = _relay?.SendRemoteReply(MouseProtocol.RemoteActRefocusResult, result.Status, result.Message) == true;
+                        Log($"[回焦] 中继通道 status={result.Status} detail={result.Message} reply={sent}");
                     }
                 });
             };

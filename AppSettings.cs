@@ -303,7 +303,7 @@ public sealed class AppSettings
                     if (loaded.SettingsVersion < 6)
                     {
                         loaded.SettingsVersion = 6;
-                        loaded.PcQrId = DeriveStableQrId();
+                        // 房间号统一在下方「整机唯一」归一化里修正（2026-12-21）
                         loaded.Save();
                     }
 
@@ -317,6 +317,20 @@ public sealed class AppSettings
                         {
                             loaded.VoiceSendArmWindowMs = 5000;
                         }
+                        loaded.Save();
+                    }
+
+                    // 房间号「整机唯一」（2026-12-21「未连上电脑自动恢复」根因修复）：
+                    // 上面 v6 迁移只在版本 < 6 时执行一次，而历史数据目录（release\framework、
+                    // release\win-x64、bin\... 等）各自落过不同的旧/随机房间号；版本升到 6/7 后
+                    // 永远不会再被纠正，实测同机两目录房间号不同（pc_4965… vs pc_ce97…），
+                    // 手机停留在旧房间、收不到电脑帧 → 显示「未连上电脑」。
+                    // 改为每次加载都以 MachineGuid 确定性派生值为准，跨目录/跨版本/重装都一致；
+                    // 读不到 MachineGuid（派生返回空串）时保留原值，避免每次启动都换房间。
+                    var stableRoom = DeriveStableQrId();
+                    if (stableRoom.Length > 0 && loaded.PcQrId != stableRoom)
+                    {
+                        loaded.PcQrId = stableRoom;
                         loaded.Save();
                     }
                     return loaded;
@@ -339,7 +353,8 @@ public sealed class AppSettings
     /// 两端房间不一致 → 跨网时手机入错房间，电脑一帧都收不到（同网走局域网看不出）。
     ///
     /// 格式与旧值保持一致：pc_&lt;8 位&gt;_&lt;16 位&gt;，长度校验不受影响。
-    /// 读不到 MachineGuid（极端情况）时退回随机，保证功能不阻塞。
+    /// 读不到 MachineGuid（极端情况）时返回空串，由调用方决定保留旧值或回退随机，
+    /// 绝不能在这里每次返回新随机值——否则调用方每次启动都会换房间（2026-12-21）。
     /// 安全说明：MachineGuid 本机可读，因此房间号对「已取得本机访问权」的人是可推算的；
     /// 但此时对方已具备更高权限，且中继只做同房间转发，风险可接受。
     /// </summary>
@@ -358,8 +373,14 @@ public sealed class AppSettings
         }
         catch
         {
-            // 读取失败退回随机，不让房间号成为启动阻塞点
+            // 读取失败返回空串，由调用方回退，避免房间号成为启动阻塞点
         }
+        return string.Empty;
+    }
+
+    /// <summary>生成随机房间号（仅在读不到 MachineGuid 时兜底一次并持久化）</summary>
+    public static string NewRandomQrId()
+    {
         var random = Guid.NewGuid().ToString("N");
         return $"pc_{random[..8]}_{random[8..24]}";
     }

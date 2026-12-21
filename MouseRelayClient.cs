@@ -461,6 +461,20 @@ public sealed class MouseRelayClient : IDisposable
                 OnClip.Invoke(clip);
                 return;
             }
+            // 一键回输入框请求（2026-12-21）：房间级独立 kind，不注入文字/按键，也不要求开启遥控配对；
+            // 只做回焦点击，执行与回执复用 OnRemoteRequest 的 refocus 分支（回执走 kind=remote/refocus_result）。
+            if (kind == MouseProtocol.KindRefocus)
+            {
+                var refocusHandler = OnRemoteRequest;
+                if (refocusHandler is null)
+                {
+                    _log("[回焦] 收到 refocus 请求但无处理回调，丢弃");
+                    return;
+                }
+                _log("[回焦] 收到中继 refocus 请求");
+                refocusHandler.Invoke(MouseProtocol.RemoteActRefocus, string.Empty, string.Empty);
+                return;
+            }
             // 手机「遥控电脑」页统一帧（2026-12-16）：必须验签通过才执行
             if (kind == MouseProtocol.KindRemote)
             {
@@ -512,7 +526,9 @@ public sealed class MouseRelayClient : IDisposable
                 // 这里只负责透传 rTs 供其记录；口径为「手机发帧时间戳 → 托盘收到并准备注入」，含双端时钟差。
                 var rTs = root.TryGetProperty("ts", out var rtsEl) && rtsEl.TryGetInt64(out var rtsv) ? rtsv : 0;
                 // FR-57 控制类动作：只请求数据/切焦点，绝不注入输入；交给托盘在 UI 线程处理并回帧
-                if (rAct == MouseProtocol.RemoteActApps || rAct == MouseProtocol.RemoteActFocus)
+                // 一键回输入框（2026-12-21）：refocus 同样只执行回焦点击，绝不走文字注入
+                if (rAct == MouseProtocol.RemoteActApps || rAct == MouseProtocol.RemoteActFocus
+                    || rAct == MouseProtocol.RemoteActRefocus)
                 {
                     var handler = OnRemoteRequest;
                     if (handler is null)

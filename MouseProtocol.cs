@@ -50,6 +50,12 @@ internal static class MouseProtocol
     public const string RemoteActAppsResult = "apps_result";
     /// <summary>电脑 → 手机：切焦点结果（沿用 kind=remote，key 为 ok/uipi/fail，text 为应用名）</summary>
     public const string RemoteActFocusResult = "focus_result";
+    /// <summary>一键回输入框请求帧（手机 → 电脑，2026-12-21）：房间级、不要求电脑开启遥控配对</summary>
+    public const string KindRefocus = "refocus";
+    /// <summary>手机请求电脑回到上次收到文字时的应用窗口与输入光标位置并点击聚焦（2026-12-21 一键回输入框）</summary>
+    public const string RemoteActRefocus = "refocus";
+    /// <summary>电脑 → 手机：回焦结果（沿用 kind=remote，key 为 ok/no_record/uipi/fail，text 为说明）</summary>
+    public const string RemoteActRefocusResult = "refocus_result";
 
     // ---- 遥控状态回执帧（电脑 → 手机，2026-12-16 新增）----
     /// <summary>

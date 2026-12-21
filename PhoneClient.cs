@@ -165,13 +165,15 @@ public sealed class PhoneClient : IDisposable
         var url = $"http://{phone.Host}:{phone.Port}/api/mouse/latest?t={Uri.EscapeDataString(phone.Token)}";
         // 遥控配对（2026-12-16）：电脑在同网带令牌轮询时顺带下发 rk（配对密钥）与 rr（房间号），
         // 手机端收到即持久化；跨网中继帧用该密钥做 HMAC。密钥只走已鉴权的局域网 HTTP，绝不进日志。
+        // 2026-12-21（未连上电脑自动恢复）：rr 不再依赖 rk——未开启遥控时也始终携带本机当前房间号，
+        // 手机据此自动匹配电脑身份；rk 仍只在开启遥控时下发。
         if (!string.IsNullOrEmpty(pairKey))
         {
             url += $"&rk={Uri.EscapeDataString(pairKey)}";
-            if (!string.IsNullOrEmpty(pairRoom))
-            {
-                url += $"&rr={Uri.EscapeDataString(pairRoom)}";
-            }
+        }
+        if (!string.IsNullOrEmpty(pairRoom))
+        {
+            url += $"&rr={Uri.EscapeDataString(pairRoom)}";
         }
         // 与 GetLatestClipAsync 保持一致的读取方式（GetAsync + ReadAsStringAsync）：
         // 这里刻意不用 HttpCompletionOption.ResponseHeadersRead —— 204 空响应下
@@ -220,6 +222,26 @@ public sealed class PhoneClient : IDisposable
             ? sigEl.GetString() ?? string.Empty
             : string.Empty;
         return new RemoteMouse(kind, active, dx, dy, clicks, act, text, key, mods, scroll, false, seq, ts, sig);
+    }
+
+    /// <summary>
+    /// 一键回输入框（2026-12-21）：把局域网通道执行后的状态回传给手机。
+    /// 正文为纯文本状态码（ok/no_record/uipi/fail），鉴权沿用 /api/* 的 ?t= 令牌。
+    /// </summary>
+    public async Task<bool> PostRefocusResultAsync(
+        DiscoveredPhone phone, string status, CancellationToken ct = default)
+    {
+        try
+        {
+            var url = $"http://{phone.Host}:{phone.Port}/api/refocus/result?t={Uri.EscapeDataString(phone.Token)}";
+            using var content = new StringContent(status ?? string.Empty, System.Text.Encoding.UTF8, "text/plain");
+            using var response = await _http.PostAsync(url, content, ct);
+            return response.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     /// <summary>

@@ -28,6 +28,10 @@ internal static class RemoteApps
     private const uint ProcessQueryLimitedInformation = 0x1000;
     private const uint TokenQuery = 0x0008;
     private const int TokenElevation = 20;
+    /// <summary>虚拟键：Alt（切前台兜底时短暂按下再松开）</summary>
+    private const byte VkMenu = 0x12;
+    /// <summary>keybd_event 标志：松开按键</summary>
+    private const uint KeyeventfKeyUp = 0x0002;
 
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
@@ -59,10 +63,12 @@ internal static class RemoteApps
     private static extern bool BringWindowToTop(IntPtr hWnd);
     [DllImport("user32.dll")]
     private static extern IntPtr SetFocus(IntPtr hWnd);
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);
     [DllImport("user32.dll")]
     private static extern void SwitchToThisWindow(IntPtr hWnd, bool altTab);
+    [DllImport("user32.dll")]
+    private static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     [DllImport("kernel32.dll")]
     private static extern uint GetCurrentThreadId();
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -154,13 +160,17 @@ internal static class RemoteApps
             var cur = GetCurrentThreadId();
             var attachedFg = false;
             var attachedTarget = false;
+            var errFg = 0;
+            var errTarget = 0;
             if (fgThread != 0 && fgThread != cur)
             {
                 attachedFg = AttachThreadInput(cur, fgThread, true);
+                errFg = Marshal.GetLastWin32Error();
             }
             if (targetThread != 0 && targetThread != cur && targetThread != fgThread)
             {
                 attachedTarget = AttachThreadInput(cur, targetThread, true);
+                errTarget = Marshal.GetLastWin32Error();
             }
             BringWindowToTop(hwnd);
             var ok = SetForegroundWindow(hwnd);
@@ -183,7 +193,34 @@ internal static class RemoteApps
                     ok = true;
                 }
             }
-            return GetForegroundWindow() == hwnd ? ("ok", string.Empty) : ("fail", "系统拒绝切换前台窗口");
+            // 前台锁兜底（2026-12-21）：当前台是 Chromium/Electron 系窗口（如 DS Bot）时，
+            // 上面的 AttachThreadInput + SetForegroundWindow 会被系统拒绝；短暂按住 Alt 再切即可放行（随即松开）。
+            var altOk = false;
+            var fgAfterAttach = GetForegroundWindow();
+            if (fgAfterAttach != hwnd)
+            {
+                keybd_event(VkMenu, 0, 0, UIntPtr.Zero);
+                try
+                {
+                    altOk = SetForegroundWindow(hwnd);
+                    SwitchToThisWindow(hwnd, true);
+                    for (var i = 0; i < 6 && GetForegroundWindow() != hwnd; i++)
+                    {
+                        Thread.Sleep(30);
+                    }
+                }
+                finally
+                {
+                    keybd_event(VkMenu, 0, KeyeventfKeyUp, UIntPtr.Zero);
+                }
+            }
+            var fgNow = GetForegroundWindow();
+            if (fgNow == hwnd)
+            {
+                return ("ok", string.Empty);
+            }
+            // 诊断（2026-12-21）：附带切前台各步结果，定位系统拒绝原因
+            return ("fail", $"系统拒绝切换前台窗口 fg={fg.ToInt64():x} ok={ok} attachFg={attachedFg} attachTarget={attachedTarget} fgAfterAttach={fgAfterAttach.ToInt64():x} alt={altOk} fgNow={fgNow.ToInt64():x} cur={cur} fgThread={fgThread} targetThread={targetThread} errFg={errFg} errTarget={errTarget}");
         }
         catch (Exception ex)
         {
