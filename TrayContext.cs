@@ -213,6 +213,19 @@ public sealed class TrayContext : ApplicationContext
     private readonly SemaphoreSlim _fileDownloadGate = new(1, 1);
     /** 已接收文件的落地路径（DedupKey → 路径），供文件投递帧复用已下载文件 */
     private readonly Dictionary<string, string> _receivedPaths = new(StringComparer.Ordinal);
+    /// <summary>FR-49：已完成取走确认的发件箱任务键（id|sha256|size|attempts），避免重复回报</summary>
+    private readonly HashSet<string> _ackedOutboxKeys = new(StringComparer.Ordinal);
+    /// <summary>FR-49：校验不一致的任务键：不再重复下载，等手机端重试（attempts 变化产生新键）</summary>
+    private readonly HashSet<string> _ackFailedOutboxKeys = new(StringComparer.Ordinal);
+    /// <summary>FR-49：校验失败回报尚未送达手机端的键（键 → 实际大小/摘要），由轮询补发</summary>
+    private readonly Dictionary<string, (long Size, string Sha)> _pendingFailAcks = new(StringComparer.Ordinal);
+    /// <summary>
+    /// FR-49：最近确认完成的发件箱文件（文件名 → 远端条目与确认时间）。
+    /// 发件箱轮询确认后手机会立即删除该文件，稍后到达的「文件投递帧」再列发件箱就找不到它；
+    /// 用这里的短时缓存按文件名找回刚才已下载的条目并粘贴，避免已收文件不投递。
+    /// </summary>
+    private readonly Dictionary<string, (RemoteFile File, DateTime AckedAt)> _recentAckedFiles = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _recentAckedGate = new();
     /** 轮询发件箱进行中标志：避免 2 秒定时器重入并发下载同一批文件 */
     private bool _polling;
     /** 已处理的最大文字 id：按 id 去重，避免同一条反复写剪贴板 */
@@ -1051,20 +1064,134 @@ public sealed class TrayContext : ApplicationContext
         await _fileDownloadGate.WaitAsync();
         try
         {
+            string path;
+            bool reused = false;
+            string? reusable = null;
             if (_receivedPaths.TryGetValue(file.DedupKey, out var existing) && File.Exists(existing))
             {
-                _received.Add(file.DedupKey);
-                return existing;
+                // 有摘要时先复核本地已落盘文件，避免复用损坏副本导致确认失败后陷入死循环
+                if (file.Sha256.Length == 0
+                    || string.Equals(await ComputeSha256Async(existing), file.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    reusable = existing;
+                }
             }
-            var path = await _phone.DownloadAsync(phone, file, folder, progress, CancellationToken.None);
-            _received.Add(file.DedupKey);
-            _receivedPaths[file.DedupKey] = path;
+            if (reusable is not null)
+            {
+                _received.Add(file.DedupKey);
+                path = reusable;
+                reused = true;
+            }
+            else
+            {
+                try
+                {
+                    path = await _phone.DownloadAsync(phone, file, folder, progress, CancellationToken.None);
+                }
+                catch (DownloadChecksumException ex)
+                {
+                    // 校验失败必须回报手机端，否则手机任务会一直停在传输中
+                    Log($"[取走确认] 下载校验失败 id={file.Id} name={file.Name} 期望={ex.ExpectedSha256} 实际={ex.ActualSha256}");
+                    await ReportChecksumFailureAsync(phone, file, ex.ActualSize, ex.ActualSha256);
+                    throw new IOException(ex.Message, ex);
+                }
+                _received.Add(file.DedupKey);
+                _receivedPaths[file.DedupKey] = path;
+            }
+            // FR-49：落盘后回读校验并向手机端确认取走
+            await AckOutboxFileAsync(phone, file, path, reused);
             return path;
         }
         finally
         {
             _fileDownloadGate.Release();
         }
+    }
+
+    /// <summary>FR-49 取走确认键：任务 id + 发布摘要 + 声明大小 + 重试次数（手机端重试产生新键）</summary>
+    private static string OutboxAckKey(RemoteFile file) => $"{file.Id}|{file.Sha256}|{file.Size}|{file.Attempts}";
+
+    /// <summary>
+    /// 校验失败回报：先登记失败键停止重复下载，再向手机端 ack(ok=false, error=checksum)；
+    /// 回报未送达则登记待补发，由后续发件箱轮询继续回报（不重新下载，等手机端重试）。
+    /// </summary>
+    private async Task ReportChecksumFailureAsync(DiscoveredPhone phone, RemoteFile file,
+        long actualSize, string actualSha)
+    {
+        var key = OutboxAckKey(file);
+        _ackFailedOutboxKeys.Add(key);
+        bool sent = await _phone.AckOutboxAsync(phone, file.Id, actualSize, actualSha, ok: false, error: "checksum");
+        if (sent)
+        {
+            _pendingFailAcks.Remove(key);
+        }
+        else
+        {
+            _pendingFailAcks[key] = (actualSize, actualSha);
+            Log($"[取走确认] 校验失败回报未送达（下次轮询补发）id={file.Id} name={file.Name}");
+        }
+    }
+
+    /// <summary>
+    /// FR-49 取走确认：回读落盘文件 SHA-256 与手机端发布的摘要比对，一致才确认「已完成」。
+    /// · 校验不一致：回报失败并抛 IOException，阻止上层把损坏文件粘贴给用户；
+    /// · 确认回报失败：只记日志，手机端任务保持待确认，下个轮询重试（不重复下载本地已有文件）；
+    /// · 旧版手机端不返回任务 id：直接跳过，保持原有行为。
+    /// </summary>
+    private async Task AckOutboxFileAsync(DiscoveredPhone phone, RemoteFile file, string path, bool reused)
+    {
+        if (file.Id.Length == 0)
+        {
+            return;
+        }
+        var key = OutboxAckKey(file);
+        if (_ackedOutboxKeys.Contains(key) || _ackFailedOutboxKeys.Contains(key))
+        {
+            return;
+        }
+        try
+        {
+            var info = new FileInfo(path);
+            var actualSha = await ComputeSha256Async(path);
+            bool matched = file.Sha256.Length == 0
+                || string.Equals(actualSha, file.Sha256, StringComparison.OrdinalIgnoreCase);
+            if (!matched)
+            {
+                Log($"[取走确认] SHA-256 不一致 id={file.Id} name={file.Name} 期望={file.Sha256} 实际={actualSha}");
+                await ReportChecksumFailureAsync(phone, file, info.Length, actualSha);
+                throw new IOException($"文件校验不一致：{file.Name}");
+            }
+            bool confirmed = await _phone.AckOutboxAsync(phone, file.Id, info.Length, actualSha, ok: true);
+            if (confirmed)
+            {
+                _ackedOutboxKeys.Add(key);
+                lock (_recentAckedGate)
+                {
+                    _recentAckedFiles[file.Name] = (file, DateTime.UtcNow);
+                }
+                Log($"[取走确认] 已完成 id={file.Id} name={file.Name} size={info.Length} reused={reused}");
+            }
+            else
+            {
+                Log($"[取走确认] 回报失败（下次轮询重试）id={file.Id} name={file.Name}");
+            }
+        }
+        catch (IOException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            Log($"[取走确认] 异常（下次轮询重试）id={file.Id} err={ex.Message}");
+        }
+    }
+
+    /// <summary>回读文件 SHA-256（小写 hex，与手机端发布摘要同格式）</summary>
+    private static async Task<string> ComputeSha256Async(string path)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+        var hash = await SHA256.HashDataAsync(stream);
+        return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
     /// <summary>
@@ -1089,7 +1216,36 @@ public sealed class TrayContext : ApplicationContext
         try
         {
             var files = await _phone.ListOutboxAsync(phone);
-            var fresh = files.Where(f => !_received.Contains(f.DedupKey)).ToList();
+            // FR-49：已下载但还没确认取走的任务也要再走一遍（复用本地文件，只补做确认）
+            var fresh = new List<RemoteFile>();
+            foreach (var f in files)
+            {
+                if (f.Id.Length > 0)
+                {
+                    var key = OutboxAckKey(f);
+                    if (_ackedOutboxKeys.Contains(key))
+                    {
+                        continue;
+                    }
+                    if (_ackFailedOutboxKeys.Contains(key))
+                    {
+                        // 补发校验失败回报（送达即移除）；不重新下载，等手机端重试递增 attempts
+                        if (_pendingFailAcks.TryGetValue(key, out var pending)
+                            && await _phone.AckOutboxAsync(phone, f.Id, pending.Size, pending.Sha, ok: false, error: "checksum"))
+                        {
+                            _pendingFailAcks.Remove(key);
+                        }
+                        continue;
+                    }
+                    fresh.Add(f);
+                    continue;
+                }
+                // 旧版手机端（无 id）：保持原行为，只下载没见过的文件
+                if (!_received.Contains(f.DedupKey))
+                {
+                    fresh.Add(f);
+                }
+            }
             if (fresh.Count == 0)
             {
                 return;
@@ -1332,34 +1488,65 @@ public sealed class TrayContext : ApplicationContext
             return false;
         }
         IReadOnlyList<RemoteFile> all;
+        List<RemoteFile>? exact = null;
         try
         {
             // ct 只在这里生效：列目录是一次轻量请求，跨网时用它快速失败，
             // 让投递链立刻转到云端通道（2026-12-06 延迟优化）。
             all = await _phone.ListOutboxAsync(phone, ct);
+            if (clipFileNames.Length > 0)
+            {
+                // 精确投递：手机端会把本次选中的文件名列表一起下发，只投这些文件。
+                // 手机「预告帧」可能早于发件箱本地发布到达（先推帧再提交发布），
+                // 首次列表看不到名单文件属正常竞态：短等重试约 1.5 秒，等文件落进发件箱。
+                var wanted = new HashSet<string>(clipFileNames, StringComparer.OrdinalIgnoreCase);
+                exact = all.Where(f => wanted.Contains(f.Name)).ToList();
+                for (var attempt = 0; exact.Count == 0 && attempt < 10; attempt++)
+                {
+                    await Task.Delay(150, ct);
+                    all = await _phone.ListOutboxAsync(phone, ct);
+                    exact = all.Where(f => wanted.Contains(f.Name)).ToList();
+                }
+            }
         }
         catch
         {
-            // 列发件箱失败：手机可能刚切后台（或已跨网不可达），交给调用方兜底云端
+            // 列发件箱失败/等待超时：手机可能刚切后台（或已跨网不可达），交给调用方兜底云端
             return false;
         }
-        if (all.Count == 0)
+        // 兼容旧版手机：不下发名单时沿用原有「最近文件/未见过的文件」逻辑。
+        if (clipFileNames.Length == 0 && all.Count == 0)
         {
             return true;
         }
-        // 精确投递：手机端会把本次选中的文件名列表一起下发，只投这些文件。
-        // 旧版手机不下发列表时（clipFileNames 为空）才回退到「最近修改的几个」。
         List<RemoteFile> candidates;
-        if (clipFileNames.Length > 0)
+        if (exact is not null)
         {
-            var wanted = new HashSet<string>(clipFileNames, StringComparer.OrdinalIgnoreCase);
-            candidates = all.Where(f => wanted.Contains(f.Name)).ToList();
-            if (candidates.Count == 0)
+            if (exact.Count == 0)
             {
-                // 名字对不上（手机刚改名、发件箱尚未刷新）：退回兜底，避免用户操作静默无响应
-                Log($"投递名单 {clipFileNames.Length} 个在发件箱未找到，改用最近文件兜底");
-                candidates = all.OrderByDescending(f => f.Mtime).Take(FileDeliverFallbackCount).ToList();
+                // 轮询先确认取走会让手机立刻删掉发件箱文件，帧稍后到达时列表里已没有它。
+                // 此时按文件名查最近确认缓存（2 分钟内），复用刚下载的本地文件投递；
+                // 缓存也找不到才放弃，不再退回「最近文件」兜底，避免把历史文件误粘进当前输入框。
+                var recent = new List<RemoteFile>();
+                var deadline = DateTime.UtcNow.AddSeconds(-120);
+                lock (_recentAckedGate)
+                {
+                    foreach (var name in clipFileNames)
+                    {
+                        if (_recentAckedFiles.TryGetValue(name, out var acked) && acked.AckedAt >= deadline)
+                        {
+                            recent.Add(acked.File);
+                        }
+                    }
+                }
+                if (recent.Count == 0)
+                {
+                    Log($"投递名单 {clipFileNames.Length} 个在发件箱未找到（已等待约 1.5 秒），放弃兜底");
+                    return false;
+                }
+                exact = recent;
             }
+            candidates = exact;
         }
         else
         {

@@ -1,3 +1,5 @@
+using System.Net;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace PengchuanTray;
@@ -6,10 +8,35 @@ namespace PengchuanTray;
 /// 手机「发件箱」里的一个文件（手机端 <c>/api/outbox/list</c> 返回）。
 /// Size / Mtime 用于「只下载新文件」的去重：同名同大小同时间即视为已收过，避免轮询反复覆盖。
 /// </summary>
-public sealed record RemoteFile(string Name, string Url, long Size = 0, long Mtime = 0)
+public sealed record RemoteFile(
+    string Name, string Url, long Size = 0, long Mtime = 0,
+    // FR-49：发件箱任务 id 与发布时 SHA-256；旧版手机端不返回时为空串（调用方按旧行为处理，不发起取走确认）
+    // Attempts：手机端重试次数（只增不改，旧端为 0）；重试后递增，电脑端据此重新下载
+    string Id = "", string Sha256 = "", int Attempts = 0)
 {
     /// <summary>去重键：名字或大小/时间任一变化都算新文件</summary>
     public string DedupKey => $"{Name}|{Size}|{Mtime}";
+}
+
+/// <summary>
+/// 下载完成但 SHA-256 与手机端发布摘要不一致（重试用尽）。携带实际摘要与大小，
+/// 供上层向手机端回报「校验失败」，让手机端任务进入失败态而不是永远停在传输中。
+/// </summary>
+public sealed class DownloadChecksumException : IOException
+{
+    public string FileName { get; }
+    public string ExpectedSha256 { get; }
+    public string ActualSha256 { get; }
+    public long ActualSize { get; }
+
+    public DownloadChecksumException(string fileName, string expected, string actual, long actualSize)
+        : base($"文件下载校验不一致：{fileName}（期望 {expected}，实际 {actual}）")
+    {
+        FileName = fileName;
+        ExpectedSha256 = expected;
+        ActualSha256 = actual;
+        ActualSize = actualSize;
+    }
 }
 
 /// <summary>
@@ -85,6 +112,39 @@ public sealed class PhoneClient : IDisposable
 
     public async Task<IReadOnlyList<RemoteFile>> ListOutboxAsync(DiscoveredPhone phone, CancellationToken ct = default)
         => await ListAsync(phone, "/api/outbox/list", ct);
+
+    /// <summary>
+    /// 电脑端取走确认（FR-49）：下载落盘且回读校验通过后调用，手机端据此把任务置「已完成」并清理发件箱文件。
+    /// 网络失败返回 false（不抛），由调用方保留任务、下次轮询重试；手机端本身按幂等实现。
+    /// </summary>
+    public async Task<bool> AckOutboxAsync(
+        DiscoveredPhone phone, string id, long size, string sha256,
+        bool ok = true, string error = "", CancellationToken ct = default)
+    {
+        if (string.IsNullOrEmpty(id))
+        {
+            return true;
+        }
+        var url = $"http://{phone.Host}:{phone.Port}/api/outbox/ack?t={Uri.EscapeDataString(phone.Token)}";
+        var payload = JsonSerializer.Serialize(new
+        {
+            id,
+            ok,
+            size,
+            sha256,
+            error
+        });
+        try
+        {
+            using var content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json");
+            using var response = await _http.PostAsync(url, content, ct);
+            return response.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     /// <summary>手机「接收目录」列表（电脑→手机方向上传的文件，自检/排查用）</summary>
     public async Task<IReadOnlyList<RemoteFile>> ListDavAsync(DiscoveredPhone phone, CancellationToken ct = default)
@@ -381,7 +441,12 @@ public sealed class PhoneClient : IDisposable
             // 此时调用方退化为「本地已存在同名文件则跳过」，不会反复覆盖。
             var size = item.TryGetProperty("size", out var s) && s.TryGetInt64(out var sv) ? sv : 0;
             var mtime = item.TryGetProperty("mtime", out var m) && m.TryGetInt64(out var mv) ? mv : 0;
-            list.Add(new RemoteFile(name, rel ?? $"/outbox/{Uri.EscapeDataString(name)}", size, mtime));
+            // FR-49：任务 id / SHA-256（旧版手机端不返回 → 空串）
+            var id = item.TryGetProperty("id", out var i) ? i.GetString() ?? string.Empty : string.Empty;
+            var sha256 = item.TryGetProperty("sha256", out var h) ? h.GetString() ?? string.Empty : string.Empty;
+            // 重试次数（旧版手机端不返回 → 0）
+            var attempts = item.TryGetProperty("attempts", out var at) && at.TryGetInt32(out var av) ? av : 0;
+            list.Add(new RemoteFile(name, rel ?? $"/outbox/{Uri.EscapeDataString(name)}", size, mtime, id, sha256, attempts));
         }
         return list;
     }
@@ -390,6 +455,9 @@ public sealed class PhoneClient : IDisposable
     /// 下载单个文件到目录，返回落地路径。
     /// 本地已存在同名且大小一致时直接跳过（返回已有路径）：
     /// 托盘重启后去重集合会清空，有了这个判断就不会把用户已经收过的文件反复覆盖。
+    /// FR-49：先下载到「目标路径 + .part」，有未完成分片时用 Range 断点续传（206 追加 / 200 从头），
+    /// 完成后按手机端发布时算好的 SHA-256 校验；不一致删分片重试（最多 2 次，即最多下载 3 轮）。
+    /// 旧版手机端不返回 sha256 时沿用旧逻辑（只按声明大小判断更不完整），不影响兼容。
     /// </summary>
     public async Task<string> DownloadAsync(
         DiscoveredPhone phone,
@@ -417,7 +485,13 @@ public sealed class PhoneClient : IDisposable
             var existing = new FileInfo(dest);
             if (existing.Exists && existing.Length == file.Size)
             {
-                return dest;
+                // 旧端无摘要直接复用；有摘要时必须校验一致才复用，避免把损坏的旧文件当成已下好
+                if (file.Sha256.Length == 0
+                    || string.Equals(await ComputeFileSha256Async(dest, ct), file.Sha256,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    return dest;
+                }
             }
         }
         // 同名文件被其它进程占用（例如用户正在看图/编辑器里开着）时，
@@ -425,16 +499,106 @@ public sealed class PhoneClient : IDisposable
         // because it is being used by another process」），整次投递失败、图片不会粘贴。
         // 这里退让成唯一文件名，保证投递成功（宁可多一个副本，也不让用户操作静默失败）。
         dest = ResolveWritablePath(dest);
+        var part = dest + ".part";
         var url = $"http://{phone.Host}:{phone.Port}{file.Url}?t={Uri.EscapeDataString(phone.Token)}";
+        const int MaxVerifyRetries = 2;
+        for (var attempt = 0; ; attempt++)
+        {
+            await DownloadToPartAsync(url, file, part, progress, ct);
+            if (file.Sha256.Length == 0)
+            {
+                // 旧版手机端没有摘要：不做哈希校验，保持旧行为
+                break;
+            }
+            var actual = await ComputeFileSha256Async(part, ct);
+            if (string.Equals(actual, file.Sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+            // 校验不一致：删掉损坏分片后整文件重下；重试次数用尽则报错（调用方不标记已接收，下轮可再试）
+            long actualSize = 0;
+            try
+            {
+                if (File.Exists(part))
+                {
+                    actualSize = new FileInfo(part).Length;
+                }
+            }
+            catch
+            {
+                // 大小读取失败不影响失败回报
+            }
+            TryDelete(part);
+            if (attempt >= MaxVerifyRetries)
+            {
+                throw new DownloadChecksumException(file.Name, file.Sha256, actual, actualSize);
+            }
+        }
+        File.Move(part, dest, overwrite: true);
+        return dest;
+    }
 
-        using var response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
+    /// <summary>
+    /// 把文件下载到 `.part` 分片：已有分片则带 `Range: bytes=offset-` 续传；
+    /// 服务端回 206 且 Content-Range 起点一致才追加，回 200/416 或起点对不上则丢弃分片从头重下。
+    /// 结束后按声明大小校验完整性（未下完保留分片并抛 IOException，下次可续传）。
+    /// </summary>
+    private async Task DownloadToPartAsync(string url, RemoteFile file, string part,
+        IProgress<double>? progress, CancellationToken ct)
+    {
+        long offset = 0;
+        var partInfo = new FileInfo(part);
+        if (partInfo.Exists)
+        {
+            offset = partInfo.Length;
+            if (file.Size > 0 && offset > file.Size)
+            {
+                // 分片比声明大小还大（旧任务残留/手机端文件被替换），丢弃重下
+                TryDelete(part);
+                offset = 0;
+            }
+        }
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        if (offset > 0)
+        {
+            request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(offset, null);
+        }
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
+        {
+            // 416：本地分片与远端对不上，丢掉从头重下
+            TryDelete(part);
+            using var plain = new HttpRequestMessage(HttpMethod.Get, url);
+            using var retry = await _http.SendAsync(plain, HttpCompletionOption.ResponseHeadersRead, ct);
+            retry.EnsureSuccessStatusCode();
+            await WritePartAsync(retry, part, 0, file, progress, ct);
+            return;
+        }
         response.EnsureSuccessStatusCode();
-        var total = response.Content.Headers.ContentLength ?? -1;
+        var resumed = offset > 0 && response.StatusCode == HttpStatusCode.PartialContent;
+        if (resumed)
+        {
+            var range = response.Content.Headers.ContentRange;
+            if (range is null || range.From != offset)
+            {
+                resumed = false;
+            }
+        }
+        await WritePartAsync(response, part, resumed ? offset : 0, file, progress, ct);
+    }
 
+    /// <summary>把响应体写入 `.part`：start&gt;0 追加（续传），否则截断重写；写入长度超限或不足都按失败处理</summary>
+    private static async Task WritePartAsync(HttpResponseMessage response, string part, long start,
+        RemoteFile file, IProgress<double>? progress, CancellationToken ct)
+    {
+        var total = file.Size > 0
+            ? file.Size
+            : (response.Content.Headers.ContentLength is long len ? start + len : -1);
         await using var input = await response.Content.ReadAsStreamAsync(ct);
-        await using var output = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+        await using var output = new FileStream(
+            part, start > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.None, 81920, useAsync: true);
         var buffer = new byte[81920];
-        long done = 0;
+        long done = start;
         int read;
         while ((read = await input.ReadAsync(buffer, ct)) > 0)
         {
@@ -442,10 +606,40 @@ public sealed class PhoneClient : IDisposable
             done += read;
             if (total > 0)
             {
-                progress?.Report((double)done / total);
+                progress?.Report(Math.Min(1.0, (double)done / total));
             }
         }
-        return dest;
+        if (file.Size > 0 && done != file.Size)
+        {
+            // 连接中断/服务端截断：保留 .part，下次带 Range 续传
+            throw new IOException($"文件下载不完整：{file.Name}（已收 {done}/{file.Size} 字节）");
+        }
+    }
+
+    /// <summary>计算本地文件 SHA-256（小写 hex，与手机端发布摘要同格式）</summary>
+    private static async Task<string> ComputeFileSha256Async(string path, CancellationToken ct)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+        var hash = await SHA256.HashDataAsync(stream, ct);
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
+    /// <summary>尽力删除文件（分片清理用，失败不抛，避免掩盖原始错误）</summary>
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (UnauthorizedAccessException)
+        {
+        }
     }
 
     /// <summary>
