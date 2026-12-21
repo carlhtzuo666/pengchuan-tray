@@ -50,6 +50,12 @@ internal sealed class AnnotationOverlayForm : Form
     private const int VoiceGuidePadding = 12;
     private const int VoiceGuideTextSlack = 12; // GDI+ 绘制中文有约 1/6 字宽的字距余量，避免尾字被省略号吞掉
     private const int VoiceGuideSuccessMs = 2500;
+    private const int VoiceFinishWaitMs = 20000;
+    private const string VoiceWaitingText = "识别中，完成后自动提交…";
+    private const string VoiceTimeoutText = "语音识别超时，请重试或再次点完成";
+    private const string ToastVoiceWaiting = "正在等待语音转写，完成后自动提交批注";
+    private const string ToastVoiceFailed = "语音未识别，批注未提交；可重试或再次点完成";
+    private const string ToastVoiceTimeout = "等待语音超时，批注未提交；可重试或再次点完成";
     private const int ToastHeight = 30;
     private const int ToastTop = 16;
 
@@ -119,6 +125,7 @@ internal sealed class AnnotationOverlayForm : Form
     private string _voiceKind = VoiceKindNone;
     private bool _voiceOk;
     private string _voiceText = string.Empty;
+    private string _lastVoiceTranscript = string.Empty;
     private long _voiceUntil;
     private int _dotPhase;
     private RectangleF _voiceRect;
@@ -136,6 +143,9 @@ internal sealed class AnnotationOverlayForm : Form
     private bool _allowClose;
     private bool _completed;
     private bool _disposed;
+    private bool _voicePending;
+    private bool _finishing;
+    private long _finishDeadline;
 
     private readonly List<TextBox> _noteBoxes = new();
     private bool _syncingNotes;
@@ -229,6 +239,7 @@ internal sealed class AnnotationOverlayForm : Form
         var mark = _session.EnsureNoteTarget();
         var index = mark.Index - 1;
         _session.SetNote(index, mark.Note + text);
+        _lastVoiceTranscript = text;
         return mark.Index;
     }
 
@@ -236,8 +247,10 @@ internal sealed class AnnotationOverlayForm : Form
     public void ShowVoiceListening()
     {
         if (_disposed) return;
+        _voicePending = true;
         _voiceKind = VoiceKindListening;
         _voiceText = VoiceListeningText;
+        _lastVoiceTranscript = string.Empty;
         _voiceUntil = 0;
         Invalidate();
     }
@@ -246,20 +259,39 @@ internal sealed class AnnotationOverlayForm : Form
     public void ShowVoiceDecoding()
     {
         if (_disposed) return;
+        _voicePending = true;
         _voiceKind = VoiceKindDecoding;
-        _voiceText = VoiceDecodingText;
+        _voiceText = _finishing ? VoiceWaitingText : VoiceDecodingText;
         _voiceUntil = 0;
         Invalidate();
     }
 
-    /// <summary>识别结果：成功 →「已写入标记 N」2s 自动隐藏；失败 → 红点「未识别到内容，请重试」3s。</summary>
+    /// <summary>识别结果：成功 → 写入标记说明；若用户已点完成则此后再收尾提交，失败/超时不丢批注。</summary>
     public void ShowVoiceResult(bool ok, int markIndex)
     {
         if (_disposed) return;
+        _voicePending = false;
         _voiceKind = VoiceKindResult;
         _voiceOk = ok;
-        _voiceText = ok ? $"已写入标记 {markIndex}" : VoiceEmptyText;
-        _voiceUntil = Environment.TickCount64 + (ok ? 2000 : 3000);
+        var transcript = _lastVoiceTranscript.Trim();
+        _voiceText = ok
+            ? (transcript.Length > 0 ? $"已转写：{transcript}" : $"已写入标记 {markIndex}")
+            : VoiceEmptyText;
+        _voiceUntil = Environment.TickCount64 + (ok ? 5000 : 3000);
+        if (_finishing)
+        {
+            _finishing = false;
+            _finishDeadline = 0;
+            if (ok)
+            {
+                CompleteNow();
+                return;
+            }
+            _voiceText = "语音未识别，批注未提交";
+            _voiceUntil = Environment.TickCount64 + 3000;
+            ShowToast(ToastVoiceFailed, 4000);
+            return;
+        }
         Invalidate();
     }
 
@@ -441,6 +473,19 @@ internal sealed class AnnotationOverlayForm : Form
             _voiceKind = VoiceKindNone;
             changed = true;
         }
+        if (_finishing && now >= _finishDeadline)
+        {
+            // 识别超时不默默提交半截内容：留在批注页，用户可重试或再次点完成只交现有文字
+            _finishing = false;
+            _finishDeadline = 0;
+            _voicePending = false;
+            _voiceKind = VoiceKindResult;
+            _voiceOk = false;
+            _voiceText = VoiceTimeoutText;
+            _voiceUntil = now + 4000;
+            ShowToast(ToastVoiceTimeout, 4000);
+            changed = true;
+        }
         if (_toast.Length > 0 && now >= _toastUntil)
         {
             _toast = string.Empty;
@@ -605,7 +650,7 @@ internal sealed class AnnotationOverlayForm : Form
         }
         else
         {
-            width = Math.Max(120f, 12f + 16f + 6f + size.Width + 14f);
+            width = Math.Min(Math.Max(120f, w - 32f), Math.Max(120f, 12f + 16f + 6f + size.Width + 34f));
         }
         var height = isGuide ? VoiceGuideHeight : VoiceBarHeight;
         _voiceRect = new RectangleF((w - width) / 2f, h - VoiceBarBottom - height, width, height);
@@ -1365,6 +1410,7 @@ internal sealed class AnnotationOverlayForm : Form
                 Invalidate();
                 return;
             case "mic":
+                if (_finishing) return;
                 if (!_voiceAvailable)
                 {
                     ShowVoiceNotReady();
@@ -1478,6 +1524,32 @@ internal sealed class AnnotationOverlayForm : Form
 
     private void CompleteSession()
     {
+        if (_disposed || _finishing)
+        {
+            return;
+        }
+        if (_voicePending)
+        {
+            // 语音仍在录音/识别：保留覆盖层，等待结果写入当前标记后再真正提交，避免截断语音
+            _finishing = true;
+            _finishDeadline = Environment.TickCount64 + VoiceFinishWaitMs;
+            _voiceKind = VoiceKindDecoding;
+            _voiceText = VoiceWaitingText;
+            _voiceUntil = 0;
+            ShowToast(ToastVoiceWaiting, 4000);
+            return;
+        }
+        CompleteNow();
+    }
+
+    private void CompleteNow()
+    {
+        if (_completed)
+        {
+            return;
+        }
+        _finishing = false;
+        _finishDeadline = 0;
         _completed = true;
         _allowClose = true;
         DialogResult = DialogResult.OK;
@@ -1486,6 +1558,9 @@ internal sealed class AnnotationOverlayForm : Form
 
     private void CancelSession()
     {
+        _finishing = false;
+        _finishDeadline = 0;
+        _voicePending = false;
         _completed = false;
         _allowClose = true;
         DialogResult = DialogResult.Cancel;

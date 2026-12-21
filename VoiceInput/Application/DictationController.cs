@@ -95,6 +95,19 @@ internal sealed class DictationController : IDisposable
     }
 
     /// <summary>
+    /// 批注覆盖层专用：在覆盖层 UI 线程按鼠标按下/松开的先后顺序执行，避免极短的按住被线程池重排成
+    /// “先停后开”导致录音一直持续到上限、转写迟迟不出。会话外语音仍走 OnGesture 的异步队列。
+    /// </summary>
+    public void OnGestureOrdered(VoiceGesture gesture)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+        HandleGesture(gesture);
+    }
+
+    /// <summary>
     /// 双击左键是否应该被当成「发送」：武装窗口未过期，且前台窗口仍是注入时的那个。
     /// 由手势层在每次左键按下时调用；返回 false 时一个事件都不拦。
     /// </summary>

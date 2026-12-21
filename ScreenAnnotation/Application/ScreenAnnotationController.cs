@@ -44,11 +44,11 @@ internal sealed class ScreenAnnotationController : IAnnotationNoteSink, IDisposa
     private readonly Action<string> _log;
     private readonly Action<string, string> _notify;
     private readonly Func<bool>? _voiceReady;
-    private readonly Action? _startVoice;
     private readonly Action? _stopVoice;
     private readonly Action<VoiceGesture>? _voiceGesture;
     private readonly Action? _requestVoiceDownload;
     private readonly Action<string, string>? _notifySaved;
+    private readonly Action<Action>? _runOnUi;
     private volatile VoiceDownloadPhase _voiceDownloadPhase = VoiceDownloadPhase.Idle;
     private volatile int _voiceDownloadPercent;
 
@@ -75,22 +75,22 @@ internal sealed class ScreenAnnotationController : IAnnotationNoteSink, IDisposa
         Action<string> log,
         Action<string, string> notify,
         Func<bool>? voiceReady = null,
-        Action? startVoice = null,
         Action? stopVoice = null,
         Action<VoiceGesture>? voiceGesture = null,
         Action? requestVoiceDownload = null,
-        Action<string, string>? notifySaved = null)
+        Action<string, string>? notifySaved = null,
+        Action<Action>? runOnUi = null)
     {
         _settings = settings;
         _store = new AnnotationStore(settings);
         _log = log;
         _notify = notify;
         _voiceReady = voiceReady;
-        _startVoice = startVoice;
         _stopVoice = stopVoice;
         _voiceGesture = voiceGesture;
         _requestVoiceDownload = requestVoiceDownload;
         _notifySaved = notifySaved;
+        _runOnUi = runOnUi;
         EnsureThread();
         Run(() => _store.ApplyAutoClean());
     }
@@ -224,6 +224,7 @@ internal sealed class ScreenAnnotationController : IAnnotationNoteSink, IDisposa
                         {
                             FinishLongCapture(false);
                         }
+                        ForegroundTracker.Uninstall();
                         _hotkey?.Dispose();
                         _hotkey = null;
                         _overlay?.Close();
@@ -274,6 +275,7 @@ internal sealed class ScreenAnnotationController : IAnnotationNoteSink, IDisposa
             System.Windows.Forms.Application.EnableVisualStyles();
             _dispatcher = new Control();
             _dispatcher.CreateControl();
+            ForegroundTracker.Install(_log);
             RegisterHotkeyCore();
             _ready.Set();
             System.Windows.Forms.Application.Run(new System.Windows.Forms.ApplicationContext());
@@ -653,23 +655,14 @@ internal sealed class ScreenAnnotationController : IAnnotationNoteSink, IDisposa
             OriginalPath = kind == KindLong ? "long.png" : "original.png"
         };
         var session = new AnnotationSession(document);
+        // 会话开始只启用语音路由，不得自动起录；必须由用户按住麦克风/长按中键/F8 触发，
+        // 否则一次轻点会被“会话自动起录 + 松开即停”变成 0.1s 近静音而误以为语音失效。
         var voiceOn = _settings.ScreenAnnotationVoiceNoteEnabled && (_voiceReady?.Invoke() ?? false);
-        var startedVoice = false;
         AnnotationOverlayForm? overlay = null;
+        var injectionTarget = ForegroundTracker.Capture();
+        _log($"[批注注入] 批注开始前目标 [{injectionTarget}]");
         try
         {
-            if (voiceOn)
-            {
-                try
-                {
-                    _startVoice?.Invoke();
-                    startedVoice = true;
-                }
-                catch (Exception ex)
-                {
-                    _log("屏幕批注: 启动语音失败 " + ex.Message);
-                }
-            }
             overlay = new AnnotationOverlayForm(
                 backdrop,
                 vb,
@@ -688,13 +681,43 @@ internal sealed class ScreenAnnotationController : IAnnotationNoteSink, IDisposa
             overlay.ShowDialog();
             if (overlay.Completed)
             {
+                var saved = false;
+                var savedText = string.Empty;
                 try
                 {
                     var dir = _store.Save(document, docImage);
                     _log($"屏幕批注: 已保存 {document.Marks.Count} 个标记 → {dir}");
-                    var savedText = document.Marks.Count > 0
+                    savedText = document.Marks.Count > 0
                         ? $"已保存 {document.Marks.Count} 个标记，点此打开批注素材"
                         : "已保存截图（未添加标记），点此打开批注素材";
+                    saved = true;
+                }
+                catch (Exception ex)
+                {
+                    _log("屏幕批注: 保存失败 " + ex);
+                    Notify("屏幕批注", "批注素材保存失败，请检查保存位置是否可写");
+                }
+                // 保存失败也继续交付：内存里的批注图与说明仍可用，不因落盘异常丢掉本次注入
+                try
+                {
+                    // SendInput 需要前台线程语义：托盘启动时把交付封送到 UI 线程；独立夹具可传同步封送器
+                    Action deliver = () => AnnotationDelivery.TryDeliver(injectionTarget, document, docImage, _log, _notify);
+                    if (_runOnUi is null)
+                    {
+                        deliver();
+                    }
+                    else
+                    {
+                        _runOnUi(deliver);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _log($"[批注注入] 交付异常 {ex.GetType().Name}: {ex.Message}");
+                    Notify("屏幕批注", "批注已保存，但自动注入失败；请从批注素材手动复制");
+                }
+                if (saved)
+                {
                     if (_notifySaved is not null)
                     {
                         _notifySaved("屏幕批注", savedText);
@@ -703,11 +726,6 @@ internal sealed class ScreenAnnotationController : IAnnotationNoteSink, IDisposa
                     {
                         Notify("屏幕批注", savedText);
                     }
-                }
-                catch (Exception ex)
-                {
-                    _log("屏幕批注: 保存失败 " + ex);
-                    Notify("屏幕批注", "批注素材保存失败，请检查保存位置是否可写");
                 }
             }
         }
@@ -721,7 +739,7 @@ internal sealed class ScreenAnnotationController : IAnnotationNoteSink, IDisposa
             _noteSessionActive = false;
             _overlay = null;
             overlay?.Dispose();
-            if (startedVoice)
+            if (voiceOn)
             {
                 try
                 {

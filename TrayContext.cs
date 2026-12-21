@@ -192,6 +192,45 @@ public sealed class TrayContext : ApplicationContext
         ui.Post(_ => action(), null);
     }
 
+    /// <summary>
+    /// 同步封送到托盘 UI 线程。SendInput 与窗口前置都依赖 UI 线程语义；
+    /// 批注线程交付时必须等它完成，不能像普通通知那样异步 Post 后先返回。
+    /// </summary>
+    private void RunOnUiSync(Action action)
+    {
+        var ui = _ui;
+        if (Volatile.Read(ref _pumpReady) == 0 || ui is null || ReferenceEquals(SynchronizationContext.Current, ui))
+        {
+            action();
+            return;
+        }
+        using var done = new ManualResetEventSlim(false);
+        Exception? error = null;
+        ui.Post(_ =>
+        {
+            try
+            {
+                action();
+            }
+            catch (Exception ex)
+            {
+                error = ex;
+            }
+            finally
+            {
+                done.Set();
+            }
+        }, null);
+        if (!done.Wait(TimeSpan.FromSeconds(10)))
+        {
+            throw new TimeoutException("等待托盘 UI 线程执行批注交付超时");
+        }
+        if (error is not null)
+        {
+            throw new InvalidOperationException("托盘 UI 线程执行批注交付失败", error);
+        }
+    }
+
     private string? _openedToken;
     private string? _openedCloudToken;
     /// <summary>云端取件客户端（2026-12-05 跨网根治）：局域网不可达时凭 shareId 匿名取文件</summary>
@@ -2872,11 +2911,11 @@ public sealed class TrayContext : ApplicationContext
                 Log,
                 (title, text) => Notify(title, text),
                 () => _dictation is not null && (_modelStore?.IsReady ?? false),
-                () => _dictation?.OnGesture(new VoiceInput.Domain.VoiceGesture(VoiceInput.Domain.VoiceGestureKind.MiddleLongPressStart, TimeSpan.Zero)),
                 StopAnnotationVoice,
-                gesture => _dictation?.OnGesture(gesture),
+                gesture => _dictation?.OnGestureOrdered(gesture),
                 RequestVoiceModelDownload,
-                OnAnnotationSavedNotify);
+                OnAnnotationSavedNotify,
+                RunOnUiSync);
             Log($"屏幕批注已启动：热键={_settings.ScreenAnnotationHotkey} 保存目录={_settings.ResolvedScreenAnnotationDir} "
                 + $"自动清理天数={_settings.ScreenAnnotationAutoCleanDays} 语音写说明={_settings.ScreenAnnotationVoiceNoteEnabled}");
         }

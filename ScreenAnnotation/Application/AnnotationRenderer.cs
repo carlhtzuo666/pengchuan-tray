@@ -88,6 +88,22 @@ internal static class AnnotationRenderer
         }
     }
 
+    /// <summary>合成批注图：原尺寸底图叠加全部标记（不含覆盖层工具条），供完成后的自动注入使用。</summary>
+    public static Bitmap RenderComposite(Bitmap source, IEnumerable<AnnotationMark> marks)
+    {
+        var bmp = new Bitmap(source.Width, source.Height, PixelFormat.Format32bppArgb);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.InterpolationMode = InterpolationMode.NearestNeighbor;
+        g.PixelOffsetMode = PixelOffsetMode.Half;
+        g.DrawImageUnscaled(source, 0, 0);
+        foreach (var mark in marks)
+        {
+            DrawShapes(g, mark.Shapes, 0f, 0f, 1f);
+        }
+        return bmp;
+    }
+
     /// <summary>把一个标记（原图裁剪区 + 该标记笔迹）渲染成独立位图，供导出与缩略图使用。</summary>
     public static Bitmap RenderMarkCrop(Bitmap source, AnnotationMark mark, int padding = CropPadding)
     {
