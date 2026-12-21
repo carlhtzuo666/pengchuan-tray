@@ -40,6 +40,16 @@ internal sealed class AnnotationOverlayForm : Form
     private const int PanelCollapsedH = 160;
     private const int VoiceBarHeight = 36;
     private const int VoiceBarBottom = 16;
+    private const int VoiceGuideHeight = 40;
+    private const int VoiceGuideCapsuleWidth = 92;
+    private const int VoiceGuideCapsuleHeight = 28;
+    private const int VoiceGuideCloseSize = 20;
+    private const int VoiceGuideCloseGap = 4;
+    private const int VoiceGuideTextDotGap = 6;
+    private const int VoiceGuideCapsuleGap = 12;
+    private const int VoiceGuidePadding = 12;
+    private const int VoiceGuideTextSlack = 12; // GDI+ 绘制中文有约 1/6 字宽的字距余量，避免尾字被省略号吞掉
+    private const int VoiceGuideSuccessMs = 2500;
     private const int ToastHeight = 30;
     private const int ToastTop = 16;
 
@@ -47,11 +57,20 @@ internal sealed class AnnotationOverlayForm : Form
     private const string VoiceKindListening = "listening";
     private const string VoiceKindDecoding = "decoding";
     private const string VoiceKindResult = "result";
-    private const string VoiceKindPersistent = "persistent";
+    private const string VoiceKindGuideNotReady = "guide-not-ready";
+    private const string VoiceKindGuideDownloading = "guide-downloading";
+    private const string VoiceKindGuideSuccess = "guide-success";
+    private const string VoiceKindGuideFailed = "guide-failed";
     private const string VoiceListeningText = "正在听";
     private const string VoiceDecodingText = "识别中";
     private const string VoiceEmptyText = "未识别到内容，请重试";
-    private const string VoiceNotReadyText = "语音模型未就绪，请先在托盘菜单下载模型";
+    private const string VoiceGuideNotReadyText = "语音模型未下载，无法使用语音讲解";
+    private const string VoiceGuideDownloadingFormat = "正在下载语音模型 {0}%（约 155 MB）";
+    private const string VoiceGuideSuccessText = "语音模型已就绪，现在可以按住说话";
+    private const string VoiceGuideFailedText = "语音模型下载失败，请检查网络后重试";
+    private const string VoiceCapsuleDownloadText = "下载模型";
+    private const string VoiceCapsuleDownloadingText = "下载中…";
+    private const string VoiceCapsuleRetryText = "重试";
     private const string ToastProtected = "这块内容被系统保护，无法截取。请换一块区域（比如浏览器窗口或桌面）重试。";
     private const string ToastCopyFailed = "复制失败，请重试";
     private const string ToastBlack = "这块画面没有可见内容，请换一块区域重试";
@@ -65,14 +84,17 @@ internal sealed class AnnotationOverlayForm : Form
     private readonly RectangleF _docClient;
     private readonly float _scale;
     private readonly AnnotationSession _session;
-    private readonly bool _voiceAvailable;
+    private bool _voiceAvailable;
     private readonly Action? _onMicDown;
     private readonly Action? _onMicUp;
+    private readonly Func<VoiceDownloadStatus>? _getVoiceDownloadStatus;
+    private readonly Action? _onRequestVoiceDownload;
 
     private readonly Font _fontUi95;
     private readonly Font _fontUi90;
     private readonly Font _fontUi105;
     private readonly Font _fontDigits;
+    private readonly Font _fontVoiceDot;
     private readonly System.Windows.Forms.Timer _timer;
 
     private RectangleF _toolbarRect;
@@ -100,6 +122,9 @@ internal sealed class AnnotationOverlayForm : Form
     private long _voiceUntil;
     private int _dotPhase;
     private RectangleF _voiceRect;
+    private RectangleF _voiceCapsuleRect;
+    private RectangleF _voiceCloseRect;
+    private int _voicePercent;
     private bool _voiceHover;
 
     private string _tool = AnnotationShapeKind.Stroke;
@@ -125,7 +150,9 @@ internal sealed class AnnotationOverlayForm : Form
         AnnotationSession session,
         bool voiceAvailable,
         Action? onMicDown,
-        Action? onMicUp)
+        Action? onMicUp,
+        Func<VoiceDownloadStatus>? getVoiceDownloadStatus = null,
+        Action? onRequestVoiceDownload = null)
     {
         _backdrop = backdrop;
         _virtualBounds = virtualBounds;
@@ -137,11 +164,14 @@ internal sealed class AnnotationOverlayForm : Form
         _voiceAvailable = voiceAvailable;
         _onMicDown = onMicDown;
         _onMicUp = onMicUp;
+        _getVoiceDownloadStatus = getVoiceDownloadStatus;
+        _onRequestVoiceDownload = onRequestVoiceDownload;
 
         _fontUi95 = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 13f);
         _fontUi90 = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 12f);
         _fontUi105 = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 14f);
         _fontDigits = AnnotationTheme.PixelFont(AnnotationTheme.FontDigits, 19f, FontStyle.Bold);
+        _fontVoiceDot = AnnotationTheme.PixelFont(AnnotationTheme.FontDigits, 14f, FontStyle.Bold);
 
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
@@ -233,12 +263,110 @@ internal sealed class AnnotationOverlayForm : Form
         Invalidate();
     }
 
-    /// <summary>语音能力不可用：状态条常驻提示，点击关闭。</summary>
+    /// <summary>引导态判定（未下载/下载中/成功/失败四态共用 40px 引导条）。</summary>
+    private static bool IsVoiceGuideKind(string kind) =>
+        kind is VoiceKindGuideNotReady or VoiceKindGuideDownloading or VoiceKindGuideSuccess or VoiceKindGuideFailed;
+
+    /// <summary>当前引导态是否带右侧胶囊。</summary>
+    private bool HasVoiceCapsule =>
+        _voiceKind is VoiceKindGuideNotReady or VoiceKindGuideDownloading or VoiceKindGuideFailed;
+
+    /// <summary>胶囊逐字文案（下载中为「下载中…」，失败为「重试」）。</summary>
+    private string VoiceCapsuleText => _voiceKind switch
+    {
+        VoiceKindGuideNotReady => VoiceCapsuleDownloadText,
+        VoiceKindGuideDownloading => VoiceCapsuleDownloadingText,
+        VoiceKindGuideFailed => VoiceCapsuleRetryText,
+        _ => string.Empty
+    };
+
+    /// <summary>胶囊可点态：未下载与失败可点，下载中灰底禁点。</summary>
+    private bool VoiceCapsuleEnabled =>
+        _voiceKind is VoiceKindGuideNotReady or VoiceKindGuideFailed;
+
+    /// <summary>鼠标是否位于可点的胶囊或失败态「×」上。</summary>
+    private bool IsVoiceGuideAction(Point p) =>
+        (VoiceCapsuleEnabled && _voiceCapsuleRect.Contains(p))
+        || (_voiceKind == VoiceKindGuideFailed && _voiceCloseRect.Contains(p));
+
+    /// <summary>
+    /// 语音不可用（麦克风触发）：按当前下载阶段展示引导态。
+    /// 未下载→黄色引导条 +「下载模型」；下载中→进度；失败→重试；已就绪→仅恢复麦克风可用。
+    /// </summary>
     public void ShowVoiceNotReady()
     {
         if (_disposed) return;
-        _voiceKind = VoiceKindPersistent;
-        _voiceText = VoiceNotReadyText;
+        var status = _getVoiceDownloadStatus?.Invoke() ?? new VoiceDownloadStatus(VoiceDownloadPhase.Idle, 0);
+        switch (status.Phase)
+        {
+            case VoiceDownloadPhase.Downloading:
+                _voiceKind = VoiceKindGuideDownloading;
+                _voicePercent = Math.Clamp(status.Percent, 0, 100);
+                _voiceText = string.Format(VoiceGuideDownloadingFormat, _voicePercent);
+                _voiceUntil = 0;
+                break;
+            case VoiceDownloadPhase.Succeeded:
+                // 模型已就绪（下载成功但原会话尚未刷新）：恢复麦克风可用并展示成功态
+                _voiceAvailable = true;
+                _voiceKind = VoiceKindGuideSuccess;
+                _voiceText = VoiceGuideSuccessText;
+                _voiceUntil = Environment.TickCount64 + VoiceGuideSuccessMs;
+                break;
+            case VoiceDownloadPhase.Failed:
+                _voiceKind = VoiceKindGuideFailed;
+                _voiceText = VoiceGuideFailedText;
+                _voiceUntil = 0;
+                break;
+            default:
+                _voiceKind = VoiceKindGuideNotReady;
+                _voiceText = VoiceGuideNotReadyText;
+                _voiceUntil = 0;
+                break;
+        }
+        Invalidate();
+    }
+
+    /// <summary>下载进度回调（批注线程）：引导条可见时切到「下载中」态并刷新百分比。</summary>
+    public void ShowVoiceDownloadProgress(int percent)
+    {
+        if (_disposed) return;
+        _voicePercent = Math.Clamp(percent, 0, 100);
+        if (!IsVoiceGuideKind(_voiceKind))
+        {
+            return;
+        }
+        _voiceKind = VoiceKindGuideDownloading;
+        _voiceText = string.Format(VoiceGuideDownloadingFormat, _voicePercent);
+        _voiceUntil = 0;
+        Invalidate();
+    }
+
+    /// <summary>下载成功（批注线程）：麦克风运行时置为可用；引导条成功态 2.5s 自动隐藏。</summary>
+    public void ShowVoiceDownloadSucceeded()
+    {
+        if (_disposed) return;
+        _voiceAvailable = true;
+        if (!IsVoiceGuideKind(_voiceKind))
+        {
+            Invalidate();
+            return;
+        }
+        _voiceKind = VoiceKindGuideSuccess;
+        _voiceText = VoiceGuideSuccessText;
+        _voiceUntil = Environment.TickCount64 + VoiceGuideSuccessMs;
+        Invalidate();
+    }
+
+    /// <summary>下载失败（批注线程）：引导条常驻失败文案 + 「重试」胶囊 + 关闭「×」。</summary>
+    public void ShowVoiceDownloadFailed()
+    {
+        if (_disposed) return;
+        if (!IsVoiceGuideKind(_voiceKind))
+        {
+            return;
+        }
+        _voiceKind = VoiceKindGuideFailed;
+        _voiceText = VoiceGuideFailedText;
         _voiceUntil = 0;
         Invalidate();
     }
@@ -246,7 +374,7 @@ internal sealed class AnnotationOverlayForm : Form
     /// <summary>隐藏语音状态条（停止录音/关闭批注时调用）。</summary>
     public void HideVoiceState()
     {
-        if (_disposed || _voiceKind is VoiceKindNone or VoiceKindPersistent)
+        if (_disposed || _voiceKind == VoiceKindNone || IsVoiceGuideKind(_voiceKind))
         {
             return;
         }
@@ -304,6 +432,11 @@ internal sealed class AnnotationOverlayForm : Form
             changed = true;
         }
         if (_voiceKind == VoiceKindResult && now >= _voiceUntil)
+        {
+            _voiceKind = VoiceKindNone;
+            changed = true;
+        }
+        if (_voiceKind == VoiceKindGuideSuccess && now >= _voiceUntil)
         {
             _voiceKind = VoiceKindNone;
             changed = true;
@@ -449,11 +582,56 @@ internal sealed class AnnotationOverlayForm : Form
         if (text.Length == 0)
         {
             _voiceRect = RectangleF.Empty;
+            _voiceCapsuleRect = RectangleF.Empty;
+            _voiceCloseRect = RectangleF.Empty;
             return;
         }
         var size = TextRenderer.MeasureText(text, _fontUi105);
-        var width = Math.Max(120f, 12f + 16f + 6f + size.Width + 14f);
-        _voiceRect = new RectangleF((w - width) / 2f, h - VoiceBarBottom - VoiceBarHeight, width, VoiceBarHeight);
+        var isGuide = IsVoiceGuideKind(_voiceKind);
+        float width;
+        if (isGuide)
+        {
+            // 引导条宽度 = 左右 12 + 点 16 + 间隙 6 + 文案 + 可选胶囊（间隔 12 + 92；失败再 + 4 + 20）
+            width = VoiceGuidePadding + 16f + VoiceGuideTextDotGap + size.Width + VoiceGuideTextSlack + VoiceGuidePadding;
+            if (HasVoiceCapsule)
+            {
+                width += VoiceGuideCapsuleGap + VoiceGuideCapsuleWidth;
+                if (_voiceKind == VoiceKindGuideFailed)
+                {
+                    width += VoiceGuideCloseGap + VoiceGuideCloseSize;
+                }
+            }
+            width = Math.Max(120f, width);
+        }
+        else
+        {
+            width = Math.Max(120f, 12f + 16f + 6f + size.Width + 14f);
+        }
+        var height = isGuide ? VoiceGuideHeight : VoiceBarHeight;
+        _voiceRect = new RectangleF((w - width) / 2f, h - VoiceBarBottom - height, width, height);
+        _voiceCapsuleRect = RectangleF.Empty;
+        _voiceCloseRect = RectangleF.Empty;
+        if (HasVoiceCapsule)
+        {
+            var capX = _voiceRect.Right - VoiceGuidePadding - VoiceGuideCapsuleWidth;
+            if (_voiceKind == VoiceKindGuideFailed)
+            {
+                capX -= VoiceGuideCloseGap + VoiceGuideCloseSize;
+            }
+            _voiceCapsuleRect = new RectangleF(
+                capX,
+                _voiceRect.Y + (_voiceRect.Height - VoiceGuideCapsuleHeight) / 2f,
+                VoiceGuideCapsuleWidth,
+                VoiceGuideCapsuleHeight);
+            if (_voiceKind == VoiceKindGuideFailed)
+            {
+                _voiceCloseRect = new RectangleF(
+                    _voiceCapsuleRect.Right + VoiceGuideCloseGap,
+                    _voiceRect.Y + (_voiceRect.Height - VoiceGuideCloseSize) / 2f,
+                    VoiceGuideCloseSize,
+                    VoiceGuideCloseSize);
+            }
+        }
     }
 
     // ───────────────────────────── 子控件：说明输入框 ─────────────────────────────
@@ -845,13 +1023,40 @@ internal sealed class AnnotationOverlayForm : Form
             VoiceKindListening => AnnotationTheme.Green,
             VoiceKindDecoding => AnnotationTheme.Yellow,
             VoiceKindResult => _voiceOk ? AnnotationTheme.Green : AnnotationTheme.Red,
+            VoiceKindGuideNotReady or VoiceKindGuideDownloading => AnnotationTheme.Yellow,
+            VoiceKindGuideSuccess => AnnotationTheme.Green,
+            VoiceKindGuideFailed => AnnotationTheme.Red,
             _ => AnnotationTheme.Red
         };
         AnnotationTheme.FillRound(g, _voiceRect, 8f, AnnotationTheme.PanelDark);
         // 状态圆点 + 文案
         var dotRect = new RectangleF(_voiceRect.X + 12f, _voiceRect.Y, 16f, _voiceRect.Height);
-        AnnotationTheme.DrawTextCentered(g, "●", _fontUi90, color, dotRect);
-        AnnotationTheme.DrawTextLeft(g, text, _fontUi105, Color.White, new RectangleF(_voiceRect.X + 34f, _voiceRect.Y, _voiceRect.Width - 44f, _voiceRect.Height));
+        AnnotationTheme.DrawTextCentered(g, "●", _fontVoiceDot, color, dotRect);
+        var textRight = IsVoiceGuideKind(_voiceKind)
+            ? (HasVoiceCapsule ? _voiceCapsuleRect.X - VoiceGuideCapsuleGap : _voiceRect.Right - VoiceGuidePadding)
+            : _voiceRect.Right - 10f;
+        var textLeft = _voiceRect.X + 34f;
+        AnnotationTheme.DrawTextLeft(g, text, _fontUi105, Color.White, new RectangleF(textLeft, _voiceRect.Y, Math.Max(0f, textRight - textLeft), _voiceRect.Height));
+        // 引导条右侧胶囊：未下载「下载模型」/ 下载中灰底禁用 / 失败「重试」+ 「×」
+        if (HasVoiceCapsule)
+        {
+            if (VoiceCapsuleEnabled)
+            {
+                AnnotationTheme.DrawCapsule(g, _voiceCapsuleRect, true, VoiceCapsuleText, _fontUi95);
+            }
+            else
+            {
+                AnnotationTheme.FillRound(g, _voiceCapsuleRect, _voiceCapsuleRect.Height / 2f, Color.FromArgb(70, 80, 90));
+                AnnotationTheme.DrawTextCentered(g, VoiceCapsuleText, _fontUi95, Color.FromArgb(102, 255, 255, 255), _voiceCapsuleRect);
+            }
+        }
+        if (_voiceKind == VoiceKindGuideFailed && _voiceCloseRect.Width > 0)
+        {
+            // 与标记删除「×」同款：20×20 内缩 5px 的两条 2px 线，这里是白色
+            using var pen = new Pen(Color.White, 2f);
+            g.DrawLine(pen, _voiceCloseRect.X + 5f, _voiceCloseRect.Y + 5f, _voiceCloseRect.Right - 5f, _voiceCloseRect.Bottom - 5f);
+            g.DrawLine(pen, _voiceCloseRect.Right - 5f, _voiceCloseRect.Y + 5f, _voiceCloseRect.X + 5f, _voiceCloseRect.Bottom - 5f);
+        }
     }
 
     private void DrawToast(Graphics g)
@@ -919,11 +1124,24 @@ internal sealed class AnnotationOverlayForm : Form
         }
         var p = e.Location;
         Focus();
-        // 语音状态条：常驻态点击关闭
-        if (_voiceKind == VoiceKindPersistent && _voiceRect.Contains(p))
+        // 语音引导条：仅胶囊（下载/重试）与失败态「×」响应；条其余区域无动作且不透传画布
+        LayoutVoiceRect(ClientSize.Width, ClientSize.Height);
+        if (IsVoiceGuideKind(_voiceKind) && _voiceRect.Contains(p))
         {
-            _voiceKind = VoiceKindNone;
-            Invalidate();
+            if (_voiceKind == VoiceKindGuideFailed && _voiceCloseRect.Contains(p))
+            {
+                _voiceKind = VoiceKindNone;
+                _voiceHover = false;
+                Cursor = Cursors.Cross;
+                Invalidate();
+                return;
+            }
+            if (VoiceCapsuleEnabled && _voiceCapsuleRect.Contains(p))
+            {
+                _onRequestVoiceDownload?.Invoke();
+                // 立即切换为下载中（灰底禁点），避免等待托盘线程回调期间重复点击
+                ShowVoiceDownloadProgress(0);
+            }
             return;
         }
         // 清除确认气泡：点外部先收起
@@ -993,7 +1211,8 @@ internal sealed class AnnotationOverlayForm : Form
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        var hover = _voiceKind == VoiceKindPersistent && _voiceRect.Contains(e.Location);
+        LayoutVoiceRect(ClientSize.Width, ClientSize.Height);
+        var hover = IsVoiceGuideKind(_voiceKind) && IsVoiceGuideAction(e.Location);
         if (hover != _voiceHover)
         {
             _voiceHover = hover;
@@ -1300,6 +1519,7 @@ internal sealed class AnnotationOverlayForm : Form
             _fontUi90.Dispose();
             _fontUi105.Dispose();
             _fontDigits.Dispose();
+            _fontVoiceDot.Dispose();
         }
         base.Dispose(disposing);
     }

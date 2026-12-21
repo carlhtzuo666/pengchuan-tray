@@ -46,8 +46,12 @@ internal sealed class AnnotationMaterialsTrayForm : Form
 
     private bool _expanded;
     private bool _pinned = true;
+    private bool _showWithoutActivation;
     private int _page;
     private int _selected;
+
+    /// <summary>保存后自动弹出时不抢前台焦点（手动打开仍正常激活）。</summary>
+    protected override bool ShowWithoutActivation => _showWithoutActivation;
 
     // 窗口拖动 / 缩略图拖出：按下时记录起点，移动超过阈值才真正开始
     private bool _movingWindow;
@@ -88,16 +92,34 @@ internal sealed class AnnotationMaterialsTrayForm : Form
         RefreshDocs();
     }
 
-    /// <summary>显示托盘（首次贴屏幕右下角距右/下各 16px）；已显示时只刷新。</summary>
-    public void ShowTray()
+    /// <summary>
+    /// 显示托盘（首次贴屏幕右下角距右/下各 16px）；已显示时只刷新。
+    /// collapse=true 用于保存后自动弹出，强制收起态；autoPopup=true 同时不抢焦点、不置顶锁定。
+    /// </summary>
+    public void ShowTray(bool collapse = false, bool autoPopup = false)
     {
         RefreshDocs();
+        if (collapse && _expanded)
+        {
+            SetExpanded(false);
+        }
+        if (autoPopup)
+        {
+            _pinned = false;
+            TopMost = false;
+            _showWithoutActivation = true;
+        }
+        else
+        {
+            _showWithoutActivation = false;
+            TopMost = _pinned;
+        }
         if (!Visible)
         {
             PlaceAtCorner();
             Show();
         }
-        else
+        else if (!autoPopup)
         {
             BringToFront();
         }

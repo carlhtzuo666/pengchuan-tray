@@ -6,6 +6,22 @@ using PengchuanTray.VoiceInput.Domain;
 
 namespace PengchuanTray.ScreenAnnotation.Application;
 
+/// <summary>批注覆盖层语音模型下载引导的阶段（与托盘下载任务共用同一状态）。</summary>
+internal enum VoiceDownloadPhase
+{
+    /// <summary>尚未发起下载（模型未就绪）。</summary>
+    Idle,
+    /// <summary>下载中。</summary>
+    Downloading,
+    /// <summary>下载成功，模型已就绪。</summary>
+    Succeeded,
+    /// <summary>下载失败。</summary>
+    Failed
+}
+
+/// <summary>语音模型下载状态快照（阶段 + 0~100 进度）。</summary>
+internal readonly record struct VoiceDownloadStatus(VoiceDownloadPhase Phase, int Percent);
+
 /// <summary>
 /// 屏幕批注控制器（用例层编排 + 独立 UI 线程宿主）：持有专用的 STA 批注线程，
 /// 该线程切 PerMonitorV2（路线 A），进程整体保持 DPI-Unaware；所有 WinForms 窗体
@@ -31,6 +47,10 @@ internal sealed class ScreenAnnotationController : IAnnotationNoteSink, IDisposa
     private readonly Action? _startVoice;
     private readonly Action? _stopVoice;
     private readonly Action<VoiceGesture>? _voiceGesture;
+    private readonly Action? _requestVoiceDownload;
+    private readonly Action<string, string>? _notifySaved;
+    private volatile VoiceDownloadPhase _voiceDownloadPhase = VoiceDownloadPhase.Idle;
+    private volatile int _voiceDownloadPercent;
 
     private Thread? _thread;
     private readonly ManualResetEventSlim _ready = new(false);
@@ -57,7 +77,9 @@ internal sealed class ScreenAnnotationController : IAnnotationNoteSink, IDisposa
         Func<bool>? voiceReady = null,
         Action? startVoice = null,
         Action? stopVoice = null,
-        Action<VoiceGesture>? voiceGesture = null)
+        Action<VoiceGesture>? voiceGesture = null,
+        Action? requestVoiceDownload = null,
+        Action<string, string>? notifySaved = null)
     {
         _settings = settings;
         _store = new AnnotationStore(settings);
@@ -67,6 +89,8 @@ internal sealed class ScreenAnnotationController : IAnnotationNoteSink, IDisposa
         _startVoice = startVoice;
         _stopVoice = stopVoice;
         _voiceGesture = voiceGesture;
+        _requestVoiceDownload = requestVoiceDownload;
+        _notifySaved = notifySaved;
         EnsureThread();
         Run(() => _store.ApplyAutoClean());
     }
@@ -148,6 +172,37 @@ internal sealed class ScreenAnnotationController : IAnnotationNoteSink, IDisposa
             return;
         }
         overlay.ShowVoiceResult(ok, Math.Max(1, _lastVoiceMarkIndex));
+    });
+
+    /// <summary>语音模型下载开始（托盘线程调用；同步覆盖层进入「下载中」态）。</summary>
+    public void NotifyVoiceDownloadStarted() => Run(() =>
+    {
+        _voiceDownloadPhase = VoiceDownloadPhase.Downloading;
+        _voiceDownloadPercent = 0;
+        _overlay?.ShowVoiceDownloadProgress(0);
+    });
+
+    /// <summary>语音模型下载进度（托盘线程调用；进度双通道与托盘菜单一致）。</summary>
+    public void NotifyVoiceDownloadProgress(int percent) => Run(() =>
+    {
+        var value = Math.Clamp(percent, 0, 100);
+        _voiceDownloadPhase = VoiceDownloadPhase.Downloading;
+        _voiceDownloadPercent = value;
+        _overlay?.ShowVoiceDownloadProgress(value);
+    });
+
+    /// <summary>语音模型下载结束（托盘线程调用；成功置麦克风可用并展示 2.5s 成功条，失败常驻重试）。</summary>
+    public void NotifyVoiceDownloadCompleted(bool ok) => Run(() =>
+    {
+        _voiceDownloadPhase = ok ? VoiceDownloadPhase.Succeeded : VoiceDownloadPhase.Failed;
+        if (ok)
+        {
+            _overlay?.ShowVoiceDownloadSucceeded();
+        }
+        else
+        {
+            _overlay?.ShowVoiceDownloadFailed();
+        }
     });
 
     public void Dispose()
@@ -310,7 +365,8 @@ internal sealed class ScreenAnnotationController : IAnnotationNoteSink, IDisposa
         {
             return; // 正在框选/批注/长截图时不重入
         }
-        RunCaptureCore(false);
+        // UI 规范 v2：Ctrl+Alt+S 改绑全屏截图并直接进入批注（区域框选已无菜单/热键入口）
+        RunFullScreenCore();
     }
 
     // ───────────────────────────── 截图流程 ─────────────────────────────
@@ -614,7 +670,18 @@ internal sealed class ScreenAnnotationController : IAnnotationNoteSink, IDisposa
                     _log("屏幕批注: 启动语音失败 " + ex.Message);
                 }
             }
-            overlay = new AnnotationOverlayForm(backdrop, vb, docImage, docRect, scale, session, voiceOn, OnMicDown, OnMicUp);
+            overlay = new AnnotationOverlayForm(
+                backdrop,
+                vb,
+                docImage,
+                docRect,
+                scale,
+                session,
+                voiceOn,
+                OnMicDown,
+                OnMicUp,
+                () => new VoiceDownloadStatus(_voiceDownloadPhase, _voiceDownloadPercent),
+                _requestVoiceDownload);
             _overlay = overlay;
             _lastVoiceMarkIndex = 0;
             _noteSessionActive = true;
@@ -625,7 +692,17 @@ internal sealed class ScreenAnnotationController : IAnnotationNoteSink, IDisposa
                 {
                     var dir = _store.Save(document, docImage);
                     _log($"屏幕批注: 已保存 {document.Marks.Count} 个标记 → {dir}");
-                    Notify("屏幕批注", document.Marks.Count > 0 ? $"已保存 {document.Marks.Count} 个标记" : "已保存截图（未添加标记）");
+                    var savedText = document.Marks.Count > 0
+                        ? $"已保存 {document.Marks.Count} 个标记，点此打开批注素材"
+                        : "已保存截图（未添加标记），点此打开批注素材";
+                    if (_notifySaved is not null)
+                    {
+                        _notifySaved("屏幕批注", savedText);
+                    }
+                    else
+                    {
+                        Notify("屏幕批注", savedText);
+                    }
                 }
                 catch (Exception ex)
                 {

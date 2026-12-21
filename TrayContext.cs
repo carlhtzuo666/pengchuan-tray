@@ -355,6 +355,8 @@ public sealed class TrayContext : ApplicationContext
     private string _lastCode = string.Empty;
     /// <summary>当前气泡关联的验证码：非空时点击气泡即复制它，其它气泡不响应</summary>
     private string _balloonActionCode = string.Empty;
+    /// <summary>当前气泡是否为「批注已保存」：点击气泡打开批注素材浮窗</summary>
+    private bool _balloonAnnotationMaterials;
     /// <summary>上次弹验证码气泡的验证码与时间（同一验证码 60 秒内不重复推送）</summary>
     private string _lastCodeNotified = string.Empty;
     private DateTime _lastCodeNotifiedUtc = DateTime.MinValue;
@@ -373,12 +375,13 @@ public sealed class TrayContext : ApplicationContext
     private VoiceInput.Infrastructure.VoiceIndicator? _indicator;
     /// <summary>屏幕批注控制器（FR-61；独立 STA 线程承载遮罩/批注窗口）</summary>
     private ScreenAnnotation.Application.ScreenAnnotationController? _annotation;
-    /// <summary>屏幕批注托盘子菜单项（热键文案在设置保存后刷新）</summary>
-    private readonly ToolStripMenuItem _annoRegionItem;
+    /// <summary>屏幕批注菜单项（UI 规范 v2：只保留全屏截图（带热键）与设置）</summary>
     private readonly ToolStripMenuItem _annoFullItem;
-    private readonly ToolStripMenuItem _annoLongItem;
-    private readonly ToolStripMenuItem _annoMaterialsItem;
     private readonly ToolStripMenuItem _annoSettingsItem;
+    /// <summary>用户已主动关闭素材浮窗：本次运行期间保存后不再自动弹出（手动入口仍可打开）</summary>
+    private bool _annotationMaterialsClosedByUser;
+    /// <summary>程序内重建/退出关闭素材浮窗时置位，避免误记为用户主动关闭</summary>
+    private bool _suppressMaterialsTrayCloseFlag;
     /// <summary>批注素材 / 批注设置窗口（托盘线程持有，避免被 GC 回收）</summary>
     private ScreenAnnotation.Infrastructure.AnnotationMaterialsForm? _materialsForm;
     /// <summary>批注素材浮动托盘（收起 260×48 / 展开 320×360；托盘线程持有）</summary>
@@ -478,15 +481,8 @@ public sealed class TrayContext : ApplicationContext
         _localSendPinItem = new ToolStripMenuItem("LocalSend：PIN 保护", null, (_, _) => ToggleLocalSendPin());
         _localSendRegenPinItem = new ToolStripMenuItem("LocalSend：重新生成 PIN", null, (_, _) => RegenerateLocalSendPin());
 
-        // 屏幕批注（FR-61，2026-12-17）：区域/全屏/长截图 / 素材 / 设置
-        _annoRegionItem = new ToolStripMenuItem(
-            string.IsNullOrWhiteSpace(_settings.ScreenAnnotationHotkey)
-                ? "屏幕批注：区域截图"
-                : $"屏幕批注：区域截图（{_settings.ScreenAnnotationHotkey}）",
-            null, (_, _) => _annotation?.StartRegionCapture());
-        _annoFullItem = new ToolStripMenuItem("屏幕批注：全屏截图", null, (_, _) => _annotation?.StartFullScreenCapture());
-        _annoLongItem = new ToolStripMenuItem("屏幕批注：长截图（实验）", null, (_, _) => _annotation?.StartLongCapture());
-        _annoMaterialsItem = new ToolStripMenuItem("屏幕批注：批注素材", null, (_, _) => ShowAnnotationMaterials());
+        // 屏幕批注（UI 规范 v2）：只保留全屏截图（带热键）与设置；区域/长截图/素材菜单入口下线（代码保留）
+        _annoFullItem = new ToolStripMenuItem(AnnotationFullItemText(), null, (_, _) => _annotation?.StartFullScreenCapture());
         _annoSettingsItem = new ToolStripMenuItem("屏幕批注：设置", null, (_, _) => ShowAnnotationSettings());
 
         // 最近验证码兜底行（UI 规范 §5.3）：有验证码到达后才显示，点击复制到剪贴板
@@ -528,11 +524,8 @@ public sealed class TrayContext : ApplicationContext
         menu.Items.Add(_startupItem);
         menu.Items.Add(_shellItem);
         menu.Items.Add(new ToolStripSeparator());
-        // 屏幕批注入口（FR-61）：截图批注 / 素材 / 设置
-        menu.Items.Add(_annoRegionItem);
+        // 屏幕批注入口（UI 规范 v2）：全屏截图（带热键） / 设置
         menu.Items.Add(_annoFullItem);
-        menu.Items.Add(_annoLongItem);
-        menu.Items.Add(_annoMaterialsItem);
         menu.Items.Add(_annoSettingsItem);
         menu.Items.Add(new ToolStripSeparator());
         // 语音输入放前面：这是高频操作，不该埋在最底下
@@ -2881,7 +2874,9 @@ public sealed class TrayContext : ApplicationContext
                 () => _dictation is not null && (_modelStore?.IsReady ?? false),
                 () => _dictation?.OnGesture(new VoiceInput.Domain.VoiceGesture(VoiceInput.Domain.VoiceGestureKind.MiddleLongPressStart, TimeSpan.Zero)),
                 StopAnnotationVoice,
-                gesture => _dictation?.OnGesture(gesture));
+                gesture => _dictation?.OnGesture(gesture),
+                RequestVoiceModelDownload,
+                OnAnnotationSavedNotify);
             Log($"屏幕批注已启动：热键={_settings.ScreenAnnotationHotkey} 保存目录={_settings.ResolvedScreenAnnotationDir} "
                 + $"自动清理天数={_settings.ScreenAnnotationAutoCleanDays} 语音写说明={_settings.ScreenAnnotationVoiceNoteEnabled}");
         }
@@ -2926,27 +2921,83 @@ public sealed class TrayContext : ApplicationContext
     }
 
     /// <summary>打开「批注素材」浮动托盘（收起 260×48 / 展开 320×360）；「+」与「预览」再打开列表窗。</summary>
-    private void ShowAnnotationMaterials()
+    private void ShowAnnotationMaterials(bool autoShow = false)
     {
         try
         {
             if (_materialsTray is null || _materialsTray.IsDisposed)
             {
                 var store = new ScreenAnnotation.Infrastructure.AnnotationStore(_settings);
-                _materialsTray = new ScreenAnnotation.Infrastructure.AnnotationMaterialsTrayForm(
+                var trayForm = new ScreenAnnotation.Infrastructure.AnnotationMaterialsTrayForm(
                     store,
                     doc => ShowAnnotationMaterialsList(doc, store),
                     (title, text) => Notify(title, text),
                     Log,
                     RefreshAnnotationMaterialsViews);
+                trayForm.FormClosed += (_, _) =>
+                {
+                    if (!_suppressMaterialsTrayCloseFlag && ReferenceEquals(_materialsTray, trayForm))
+                    {
+                        _annotationMaterialsClosedByUser = true;
+                    }
+                };
+                _materialsTray = trayForm;
             }
-            _materialsTray.ShowTray();
+            _materialsTray.ShowTray(autoShow, autoShow);
             Log("屏幕批注: 已显示批注素材托盘");
         }
         catch (Exception ex)
         {
             Log($"打开批注素材托盘失败：{ex.GetType().Name}: {ex.Message}");
             Notify("屏幕批注", "打开批注素材失败");
+        }
+    }
+
+    /// <summary>托盘菜单/设置/气泡共用的热键文案源（全屏截图项）。</summary>
+    private string AnnotationFullItemText() =>
+        string.IsNullOrWhiteSpace(_settings.ScreenAnnotationHotkey)
+            ? "屏幕批注：全屏截图"
+            : $"屏幕批注：全屏截图（{_settings.ScreenAnnotationHotkey}）";
+
+    /// <summary>覆盖层下载胶囊请求：切回托盘 UI 线程，与菜单「语音输入：下载模型」共用 DownloadVoiceModel。</summary>
+    private void RequestVoiceModelDownload()
+    {
+        try
+        {
+            var ctx = _uiContext;
+            if (ctx is null)
+            {
+                DownloadVoiceModel();
+                return;
+            }
+            ctx.Post(_ => DownloadVoiceModel(), null);
+        }
+        catch (Exception ex)
+        {
+            Log($"请求下载语音模型失败：{ex.GetType().Name}: {ex.Message}");
+        }
+    }
+
+    /// <summary>批注保存成功通知（批注线程调用）：切回托盘 UI 线程，弹可点击气泡并自动显示素材浮窗。</summary>
+    private void OnAnnotationSavedNotify(string title, string text)
+    {
+        var ctx = _uiContext;
+        if (ctx is null)
+        {
+            HandleAnnotationSaved(title, text);
+            return;
+        }
+        ctx.Post(_ => HandleAnnotationSaved(title, text), null);
+    }
+
+    /// <summary>托盘 UI 线程：保存气泡点击可打开素材浮窗；保存后自动弹一次（用户关闭后本次不再自动弹）。</summary>
+    private void HandleAnnotationSaved(string title, string text)
+    {
+        Notify(title, text);
+        _balloonAnnotationMaterials = true;
+        if (!_annotationMaterialsClosedByUser)
+        {
+            ShowAnnotationMaterials(true);
         }
     }
 
@@ -3012,7 +3063,8 @@ public sealed class TrayContext : ApplicationContext
                 _settingsForm = new ScreenAnnotation.Infrastructure.AnnotationSettingsForm(
                     _settings,
                     OnAnnotationSettingsSaved,
-                    dir => OpenFolder(dir));
+                    dir => OpenFolder(dir),
+                    () => ShowAnnotationMaterials());
             }
             _settingsForm.Show();
             _settingsForm.Activate();
@@ -3028,16 +3080,16 @@ public sealed class TrayContext : ApplicationContext
     private void OnAnnotationSettingsSaved()
     {
         _annotation?.RefreshHotkey();
-        _annoRegionItem.Text = string.IsNullOrWhiteSpace(_settings.ScreenAnnotationHotkey)
-            ? "屏幕批注：区域截图"
-            : $"屏幕批注：区域截图（{_settings.ScreenAnnotationHotkey}）";
+        _annoFullItem.Text = AnnotationFullItemText();
         // 保存目录可能变化：关掉旧的素材窗/托盘，下次打开按新目录重建
         var materials = _materialsForm;
         _materialsForm = null;
         try { materials?.Close(); materials?.Dispose(); } catch { /* 忽略 */ }
         var tray = _materialsTray;
         _materialsTray = null;
+        _suppressMaterialsTrayCloseFlag = true;
         try { tray?.Close(); tray?.Dispose(); } catch { /* 忽略 */ }
+        finally { _suppressMaterialsTrayCloseFlag = false; }
         Log($"屏幕批注设置已保存：热键={_settings.ScreenAnnotationHotkey} 保存目录={_settings.ResolvedScreenAnnotationDir} "
             + $"自动清理天数={_settings.ScreenAnnotationAutoCleanDays} 语音写说明={_settings.ScreenAnnotationVoiceNoteEnabled}");
     }
@@ -3176,6 +3228,8 @@ public sealed class TrayContext : ApplicationContext
 
         if (store.IsReady)
         {
+            // 覆盖层可能刚点过「下载模型」：同步为成功态，避免停留在「下载中 0%」
+            _annotation?.NotifyVoiceDownloadCompleted(true);
             Notify("语音模型已就绪", store.ModelDirectory);
             OpenVoiceFolder();
             return;
@@ -3183,12 +3237,14 @@ public sealed class TrayContext : ApplicationContext
 
         _voiceModelDownloading = true;
         _voiceDownloadItem.Enabled = false;
+        _annotation?.NotifyVoiceDownloadStarted();
         var missing = string.Join('、', store.MissingFiles);
         Notify("开始下载语音模型",
             $"缺失 {missing}；约 155 MB，下载完成后自动解压，请保持网络畅通");
         Log($"语音模型下载开始：目标={store.ModelDirectory} 缺失=[{missing}]");
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
+        var downloadOk = false;
         try
         {
             var lastPercent = -1;
@@ -3202,9 +3258,12 @@ public sealed class TrayContext : ApplicationContext
                 }
                 lastPercent = percent;
                 _voiceDownloadItem.Text = $"语音输入：下载模型 {percent}%";
+                // 进度双通道：覆盖层引导条与托盘菜单项文字实时一致
+                _annotation?.NotifyVoiceDownloadProgress(percent);
             });
 
             var ok = await Task.Run(() => store.EnsureAsync(progress, CancellationToken.None));
+            downloadOk = ok;
             sw.Stop();
 
             if (ok)
@@ -3229,6 +3288,7 @@ public sealed class TrayContext : ApplicationContext
             _voiceModelDownloading = false;
             _voiceDownloadItem.Enabled = true;
             RefreshVoiceMenuState();
+            _annotation?.NotifyVoiceDownloadCompleted(downloadOk);
         }
     }
 
@@ -4533,20 +4593,25 @@ public sealed class TrayContext : ApplicationContext
     private void OnBalloonClicked()
     {
         var code = _balloonActionCode;
-        if (string.IsNullOrEmpty(code))
+        if (!string.IsNullOrEmpty(code))
         {
+            try
+            {
+                Clipboard.SetDataObject(code, true);
+                Notify("已复制", $"{code} 已复制，可直接粘贴");
+                Log("[验证码] 点击气泡已复制到剪贴板");
+            }
+            catch (Exception ex)
+            {
+                Notify("复制失败", "请打开贴传托盘菜单手动复制");
+                Log($"[验证码] 气泡复制失败：{ex.GetType().Name}");
+            }
             return;
         }
-        try
+        if (_balloonAnnotationMaterials)
         {
-            Clipboard.SetDataObject(code, true);
-            Notify("已复制", $"{code} 已复制，可直接粘贴");
-            Log("[验证码] 点击气泡已复制到剪贴板");
-        }
-        catch (Exception ex)
-        {
-            Notify("复制失败", "请打开贴传托盘菜单手动复制");
-            Log($"[验证码] 气泡复制失败：{ex.GetType().Name}");
+            _balloonAnnotationMaterials = false;
+            ShowAnnotationMaterials();
         }
     }
 
@@ -4573,6 +4638,7 @@ public sealed class TrayContext : ApplicationContext
     private void Notify(string title, string text)
     {
         _balloonActionCode = string.Empty; // 普通气泡不响应点击（验证码气泡在 NotifyCode 里单独登记）
+        _balloonAnnotationMaterials = false; // 普通气泡不响应点击（保存气泡在 Notify 之后单独登记）
         try
         {
             _icon.BalloonTipTitle = title;

@@ -10,13 +10,15 @@ namespace PengchuanTray.ScreenAnnotation.Infrastructure;
 internal sealed class AnnotationSettingsForm : Form
 {
     private const int W = 520;
-    private const int H = 430;
+    private const int H = 470;
 
     private readonly AppSettings _settings;
     private readonly Action _onSaved;
     private readonly Action<string> _onOpenFolder;
+    private readonly Action? _onOpenMaterials;
     private readonly Font _font = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 13f);
     private readonly Font _fontSmall = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 12f);
+    private readonly Font _fontHint = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 11f);
     private readonly Font _fontTitle = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 14f, FontStyle.Bold);
 
     private readonly TextBox _hotkeyBox = new();
@@ -25,11 +27,12 @@ internal sealed class AnnotationSettingsForm : Form
     private readonly CheckBox _voiceBox = new();
     private readonly Label _errorLabel = new();
 
-    public AnnotationSettingsForm(AppSettings settings, Action onSaved, Action<string> onOpenFolder)
+    public AnnotationSettingsForm(AppSettings settings, Action onSaved, Action<string> onOpenFolder, Action? onOpenMaterials = null)
     {
         _settings = settings;
         _onSaved = onSaved;
         _onOpenFolder = onOpenFolder;
+        _onOpenMaterials = onOpenMaterials;
 
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -61,7 +64,7 @@ internal sealed class AnnotationSettingsForm : Form
         _hotkeyBox.Location = new Point(150, 92);
         _hotkeyBox.Size = new Size(200, 28);
         Controls.Add(_hotkeyBox);
-        Controls.Add(new Label { Text = "如 Ctrl+Alt+S；需至少带一个 Ctrl/Alt/Shift/Win 修饰键", Font = _fontSmall, ForeColor = Color.FromArgb(110, 122, 138), AutoSize = true, Location = new Point(36, 126) });
+        Controls.Add(new Label { Text = "按下热键直接全屏截图并进入批注（如 Ctrl+Alt+S；需至少带一个 Ctrl/Alt/Shift/Win 修饰键）", Font = _fontHint, ForeColor = Color.FromArgb(110, 122, 138), AutoSize = true, Location = new Point(36, 126) });
 
         Controls.Add(new Label { Text = "保存位置", Font = _font, ForeColor = Color.FromArgb(30, 36, 44), AutoSize = true, Location = new Point(36, 156) });
         _dirBox.Font = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 13f);
@@ -95,14 +98,20 @@ internal sealed class AnnotationSettingsForm : Form
         _errorLabel.Font = _fontSmall;
         _errorLabel.ForeColor = AnnotationTheme.Red;
         _errorLabel.AutoSize = true;
-        _errorLabel.Location = new Point(24, 372);
+        _errorLabel.Location = new Point(24, 374);
         Controls.Add(_errorLabel);
 
-        var save = new Button { Text = "保存", Font = _font, Location = new Point(W - 122, 376), Size = new Size(96, 34), FlatStyle = FlatStyle.Flat, BackColor = AnnotationTheme.Green, ForeColor = Color.White };
+        // 素材入口（UI 规范 v2）：底部文字按钮，样式与取消/保存一致
+        var materials = new Button { Text = "打开批注素材…", Font = _font, Location = new Point(22, 408), Size = new Size(150, 34), FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Color.FromArgb(60, 70, 84) };
+        materials.FlatAppearance.BorderColor = Color.FromArgb(208, 216, 226);
+        materials.Click += (_, _) => _onOpenMaterials?.Invoke();
+        Controls.Add(materials);
+
+        var save = new Button { Text = "保存", Font = _font, Location = new Point(W - 122, 408), Size = new Size(96, 34), FlatStyle = FlatStyle.Flat, BackColor = AnnotationTheme.Green, ForeColor = Color.White };
         save.FlatAppearance.BorderSize = 0;
         save.Click += (_, _) => TrySave();
         Controls.Add(save);
-        var cancel = new Button { Text = "取消", Font = _font, Location = new Point(W - 224, 376), Size = new Size(92, 34), FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Color.FromArgb(60, 70, 84) };
+        var cancel = new Button { Text = "取消", Font = _font, Location = new Point(W - 224, 408), Size = new Size(92, 34), FlatStyle = FlatStyle.Flat, BackColor = Color.White, ForeColor = Color.FromArgb(60, 70, 84) };
         cancel.FlatAppearance.BorderColor = Color.FromArgb(208, 216, 226);
         cancel.Click += (_, _) => Close();
         Controls.Add(cancel);
@@ -189,6 +198,7 @@ internal sealed class AnnotationSettingsForm : Form
         {
             _font.Dispose();
             _fontSmall.Dispose();
+            _fontHint.Dispose();
             _fontTitle.Dispose();
         }
         base.Dispose(disposing);
