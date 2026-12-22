@@ -96,7 +96,11 @@ internal static class AnnotationRenderer
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.InterpolationMode = InterpolationMode.NearestNeighbor;
         g.PixelOffsetMode = PixelOffsetMode.Half;
-        g.DrawImageUnscaled(source, 0, 0);
+        // 必须按像素矩形 1:1 贴底图，不能用 DrawImageUnscaled：后者按「物理尺寸」（像素/DPI）绘制。
+        // 原图由批注线程（PMv2，144 DPI）产出，合成在托盘 UI 线程（DPI-Unaware，新位图默认 96 DPI）执行，
+        // 会被缩成 2/3（1920x1200 → 1280x800），右下留透明灰边，而标记仍按原文档坐标绘制，
+        // 相对内容往右下偏移。显式像素矩形不依赖位图 DPI 元数据。
+        g.DrawImage(source, new Rectangle(0, 0, source.Width, source.Height), 0, 0, source.Width, source.Height, GraphicsUnit.Pixel);
         foreach (var mark in marks)
         {
             DrawShapes(g, mark.Shapes, 0f, 0f, 1f);
