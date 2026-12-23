@@ -269,9 +269,11 @@ public sealed class PhoneDiscovery : IDisposable
     /// </summary>
     public async Task ProbeHttpAsync(CancellationToken ct = default)
     {
-        if (_current is not null)
+        // 必须用带过期判定的 Current：_current 在超时后不会被清空，
+        // 若用原始字段判断，一次手机短暂失联后就会永久早退、不再主动探测。
+        if (Current is not null)
         {
-            return; // 已有发现结果，无需探测
+            return; // 已有未过期的发现结果，无需探测
         }
         var now = DateTime.UtcNow;
         if ((now - _lastProbeUtc) < ProbeMinGap)
