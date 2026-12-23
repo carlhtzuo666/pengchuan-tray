@@ -37,11 +37,9 @@ internal sealed class LocalSendSender : IDisposable
     {
         _log = log;
         _identity = identity;
-        var handler = new HttpClientHandler
-        {
-            // 对端是自签名证书；协议靠 fingerprint 识别设备，这里不做 CA 校验
-            ServerCertificateCustomValidationCallback = (_, _, _, _) => true,
-        };
+        var handler = LanHttp.CreateHandler();
+        // 对端是自签名证书；协议靠 fingerprint 识别设备，这里不做 CA 校验
+        handler.ServerCertificateCustomValidationCallback = (_, _, _, _) => true;
         if (identity is not null)
         {
             // schannel 会把这张证书作为客户端证书发出（CN/EKU 已按官方要求配置，

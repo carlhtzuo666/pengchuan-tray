@@ -57,7 +57,7 @@ public sealed class PhoneDiscovery : IDisposable
     /// 电脑按已知网段逐个探测手机端的 `/api/discover`（免鉴权、只回端口），
     /// 探到了就直接建立发现结果。这是「主动发现」而非「被动等广播」。
     /// </summary>
-    private static readonly HttpClient ProbeHttp = new() { Timeout = TimeSpan.FromMilliseconds(700) };
+    private static readonly HttpClient ProbeHttp = new(LanHttp.CreateHandler()) { Timeout = TimeSpan.FromMilliseconds(700) };
     /// <summary>上次 HTTP 探测时刻（限流：探测比组播贵，不能每 tick 扫全网段）</summary>
     private DateTime _lastProbeUtc = DateTime.MinValue;
     /// <summary>探测最小间隔：8 秒（网段最多 254 个地址，并发探测开销可控）</summary>

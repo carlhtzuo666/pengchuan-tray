@@ -94,7 +94,7 @@ public sealed class PhoneClient : IDisposable
     /// 轮询类请求一律再套 <see cref="PollTimeout"/> 的 CancellationToken，不依赖这个值。
     /// 从 10 分钟下调为 2 分钟：即使某处漏了短超时，也不会再锁死 10 分钟。
     /// </summary>
-    private readonly HttpClient _http = new()
+    private readonly HttpClient _http = new(LanHttp.CreateHandler())
     {
         Timeout = TimeSpan.FromMinutes(2)
     };

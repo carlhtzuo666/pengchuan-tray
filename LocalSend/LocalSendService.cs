@@ -66,10 +66,8 @@ internal sealed class LocalSendService : IDisposable
         _onFileReceived = onFileReceived;
 
         // 对端用自签名证书，这里必须接受任意证书（协议本身靠 fingerprint 识别设备）
-        var registerHandler = new HttpClientHandler
-        {
-            ServerCertificateCustomValidationCallback = (_, _, _, _) => true,
-        };
+        var registerHandler = LanHttp.CreateHandler();
+        registerHandler.ServerCertificateCustomValidationCallback = (_, _, _, _) => true;
         // 官方 LocalSend 1.19+ 强制 mTLS：向对端 register 时也要带本机身份证书，
         // 否则对端按「无证书」直接断连（表现为 HttpRequestException，日志里是"自报异常"）。
         // 注意此处证书尚未生成（在 Start 里创建），因此延迟到 Start 里补挂。
