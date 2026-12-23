@@ -3623,6 +3623,12 @@ public sealed class TrayContext : ApplicationContext
             // 手机遥控页心跳（ping）的状态回执（2026-12-16）：返回真实开关状态，
             // 让手机在「未开启 / 未配对 / 已连接」之间切换而不是只靠超时。
             _relay.RemoteStateProvider = () => (CurrentRemoteState(), Environment.MachineName);
+            // 中继配对（2026-12-23）：遥控开启时允许同一中继房间的手机取当前配对密钥，
+            // 不再依赖 LAN 轮询下发；关闭时返回空串，由 MouseRelayClient 回 remote_state。
+            _relay.PairKeyProvider = () => _settings.RemoteControlEnabled
+                && !string.IsNullOrEmpty(_settings.RemoteControlKey)
+                ? _settings.RemoteControlKey
+                : string.Empty;
             // 已验签的遥控页心跳：托盘刷新连接状态行/断开菜单（后台线程写时间戳，Tick 在 UI 线程读取）
             _relay.OnRemoteActive = () => { _remoteLastSeenUtc = DateTime.UtcNow; };
             // FR-57 控制类动作（2026-12-19）：应用列表枚举与一键切焦点。

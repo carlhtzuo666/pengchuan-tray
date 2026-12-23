@@ -71,6 +71,18 @@ internal static class MouseProtocol
     /// <summary>遥控已开启但还没有配对密钥（正常不会出现，防御性返回）</summary>
     public const string RemoteStateUnpaired = "unpaired";
 
+    // ---- 中继配对帧（手机 ↔ 电脑，2026-12-23 中继做配对主通道）----
+    /// <summary>
+    /// 手机经中继请求当前遥控配对密钥（手机 → 电脑，未签名）：中继配对不再依赖 LAN 轮询。
+    /// 仅托盘开启遥控时回 pair_grant，未开启时回 remote_state（off/unpaired）。
+    /// </summary>
+    public const string KindPairReq = "pair_req";
+    /// <summary>
+    /// 电脑 → 手机：当前遥控配对密钥（字段 key、pcName、ts）。
+    /// 仅同一中继房间内回复，手机保存后立即用新密钥发签名心跳完成配对。
+    /// </summary>
+    public const string KindPairGrant = "pair_grant";
+
     // ---- 中继控制帧 ----
     /// <summary>通道偏好（电脑 → 手机：lan/relay）</summary>
     public const string KindPref = "pref";

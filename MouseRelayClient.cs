@@ -96,6 +96,12 @@ public sealed class MouseRelayClient : IDisposable
     public Func<(string State, string PcName)>? RemoteStateProvider { get; set; }
 
     /// <summary>
+    /// 中继配对密钥提供者（2026-12-23）：返回当前遥控配对密钥；遥控未开启或为空时返回空串。
+    /// 托盘在装配时注入，只给同一中继房间且在遥控开启期间的请求放行。
+    /// </summary>
+    public Func<string?>? PairKeyProvider { get; set; }
+
+    /// <summary>
     /// 已验签的遥控页心跳回调（2026-12-16）：仅当遥控已开启、密钥匹配且状态为 ok 时触发。
     /// 托盘据此刷新「手机遥控：已连接」状态行与「断开手机遥控」菜单项（后台线程回调）。
     /// </summary>
@@ -475,6 +481,32 @@ public sealed class MouseRelayClient : IDisposable
                 refocusHandler.Invoke(MouseProtocol.RemoteActRefocus, string.Empty, string.Empty);
                 return;
             }
+            // 中继配对请求（2026-12-23）：遥控配对密钥不再只靠 LAN 轮询下发，
+            // 手机被切到后台/换网/重开遥控后都能经中继重新取到当前密钥。
+            // 安全边界：只回到同一中继房间的 phone 连接，且仅遥控开启时下发；
+            // 未开启时回 remote_state，让手机及时进入 S2 而不是干等超时。
+            if (kind == MouseProtocol.KindPairReq)
+            {
+                var pairKey = PairKeyProvider?.Invoke() ?? string.Empty;
+                if (pairKey.Length == 64)
+                {
+                    var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    if (nowMs - _lastPairGrantMs >= 1000)
+                    {
+                        _lastPairGrantMs = nowMs;
+                        SendPairGrant(pairKey, Environment.MachineName);
+                        _log("[遥控] 收到中继配对请求，已下发当前配对密钥");
+                    }
+                }
+                else
+                {
+                    var stateInfo = RemoteStateProvider?.Invoke()
+                        ?? (MouseProtocol.RemoteStateOff, string.Empty);
+                    SendRemoteState(stateInfo.State, string.Empty);
+                    _log("[遥控] 收到中继配对请求，但遥控未开启，已回状态=" + stateInfo.State);
+                }
+                return;
+            }
             // 手机「遥控电脑」页统一帧（2026-12-16）：必须验签通过才执行
             if (kind == MouseProtocol.KindRemote)
             {
@@ -666,6 +698,25 @@ public sealed class MouseRelayClient : IDisposable
             ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         });
     }
+
+    /// <summary>中继配对密钥下发（2026-12-23）：仅由 KindPairReq 处理分支调用。</summary>
+    private void SendPairGrant(string key, string pcName)
+    {
+        if (!IsConnected || string.IsNullOrEmpty(key))
+        {
+            return;
+        }
+        _ = SendAsync(new
+        {
+            kind = MouseProtocol.KindPairGrant,
+            key,
+            pcName = pcName ?? string.Empty,
+            ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        });
+    }
+
+    /// <summary>最近一次下发配对密钥的时间戳（毫秒），用于防止手机重试刷屏。</summary>
+    private long _lastPairGrantMs;
 
     /// <summary>
     /// 经中继向手机回一帧遥控功能结果（FR-57，2026-12-19）：沿用 kind=remote，act 区分结果类型。
