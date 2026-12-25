@@ -113,6 +113,12 @@ public sealed class MouseRelayClient : IDisposable
     /// </summary>
     public Action<string, string, string>? OnRemoteRequest { get; set; }
 
+    /// <summary>
+    /// FR-59 网页遥控下行帧回调（2026-12-25）：仅中继标记 `_fromRole="webremote"` 的帧进入，
+    /// 在后台接收线程回调；参数为已解析的 JSON 根元素（仅在回调期间有效）。调用方自行封送/加锁。
+    /// </summary>
+    public Action<JsonElement>? OnWebRemoteFrame { get; set; }
+
     /// <param name="room">房间号 = 本机 PcQrId（手机扫码后入同一房间）</param>
     /// <param name="relayUrl">中继 WebSocket 地址（settings.json 的 relayUrl，默认值见 AppSettings）</param>
     /// <param name="onMouse">收到手机触控板指令的回调（在后台线程执行，调用方需自行封送）</param>
@@ -367,6 +373,22 @@ public sealed class MouseRelayClient : IDisposable
                 return;
             }
             var kind = kindEl.GetString();
+            // FR-59（2026-12-25）：带中继来源标记的帧只按标记分流，绝不回落到旧 phone/pc 路径。
+            // 只有中继写入的 _fromRole="webremote" 才交给网页遥控会话；缺 _wid 由会话层拒收。
+            if (root.TryGetProperty("_fromRole", out var fromRoleEl))
+            {
+                if (fromRoleEl.ValueKind == JsonValueKind.String
+                    && string.Equals(fromRoleEl.GetString(), WebRemoteService.SourceRole, StringComparison.Ordinal))
+                {
+                    OnWebRemoteFrame?.Invoke(root);
+                }
+                return;
+            }
+            // 网页帧缺来源标记说明不是中继转发，直接丢弃，避免伪造 web_pair/web_resume 等。
+            if (kind is not null && kind.StartsWith("web_", StringComparison.Ordinal))
+            {
+                return;
+            }
             if (kind == MouseProtocol.KindHello)
             {
                 // 手机刚连上：立即按当前 mDNS 发现状态强制回一次偏好。
@@ -697,6 +719,27 @@ public sealed class MouseRelayClient : IDisposable
             pcName = pcName ?? string.Empty,
             ts = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
         });
+    }
+
+    /// <summary>
+    /// FR-59（2026-12-25）：定向发送一帧到指定网页连接，frame 必须带 toWid。
+    /// 未连上、缺 toWid 或超过中继安全上限 8000 字节时直接丢弃并返回 false；
+    /// 不打印帧内容（配对/恢复成功帧含会话密钥）。
+    /// </summary>
+    public bool SendWebFrame(object? frame)
+    {
+        if (!IsConnected || frame is null)
+        {
+            return false;
+        }
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(frame);
+        if (bytes.Length > 8000)
+        {
+            _log($"[网页遥控] 下行帧过大 bytes={bytes.Length}（上限 8000），丢弃");
+            return false;
+        }
+        _ = SendAsync(frame);
+        return true;
     }
 
     /// <summary>中继配对密钥下发（2026-12-23）：仅由 KindPairReq 处理分支调用。</summary>

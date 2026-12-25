@@ -76,6 +76,32 @@ internal static class RemoteInput
     private static bool VerifySigned(long seq, long ts, string act, int dx, int dy, int scroll,
         string text, string key, string mods, string sigRaw, string keyHex, out string reason)
     {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        if (!VerifySignedStateless(seq, ts, act, dx, dy, scroll, text, key, mods, sigRaw, keyHex, now, out reason))
+        {
+            return false;
+        }
+        var sig = (sigRaw ?? string.Empty).ToLowerInvariant();
+        lock (SeenLock)
+        {
+            Prune(now);
+            if (Seen.ContainsKey(sig))
+            {
+                reason = "重复帧（重放）";
+                return false;
+            }
+            Seen[sig] = now;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// 无全局 Seen 表的验签（FR-59 网页会话复用，2026-12-25）：规则与 VerifySigned 完全一致，
+    /// 只把「签名是否用过」交给调用方按会话/帧类型独立防重放，避免不同网页会话互相挤占签名表。
+    /// </summary>
+    internal static bool VerifySignedStateless(long seq, long ts, string act, int dx, int dy, int scroll,
+        string text, string key, string mods, string sigRaw, string keyHex, long nowMs, out string reason)
+    {
         reason = string.Empty;
         if (string.IsNullOrEmpty(keyHex) || keyHex.Length != 64)
         {
@@ -98,8 +124,7 @@ internal static class RemoteInput
             reason = "签名格式非法";
             return false;
         }
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        if (Math.Abs(now - ts) > MaxClockSkewMs)
+        if (ts > nowMs + MaxClockSkewMs || ts < nowMs - MaxClockSkewMs)
         {
             reason = "时间戳超出允许窗口";
             return false;
@@ -113,16 +138,6 @@ internal static class RemoteInput
         {
             reason = "签名不匹配";
             return false;
-        }
-        lock (SeenLock)
-        {
-            Prune(now);
-            if (Seen.ContainsKey(sig))
-            {
-                reason = "重复帧（重放）";
-                return false;
-            }
-            Seen[sig] = now;
         }
         return true;
     }

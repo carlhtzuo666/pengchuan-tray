@@ -342,6 +342,12 @@ public sealed class TrayContext : ApplicationContext
     /** 实时同步菜单项（勾选状态反映 _settings.RealtimeSync） */
     private readonly ToolStripMenuItem _realtimeItem;
     private readonly ToolStripMenuItem _remoteItem;
+    /// <summary>FR-59（2026-12-25）：手机浏览器轻量网页端配对弹窗入口（独立于手机遥控开关）</summary>
+    private readonly ToolStripMenuItem _webRemoteItem;
+    /// <summary>FR-59：网页配对/内存会话状态机；仅内存，不落盘，随托盘生命周期失效</summary>
+    private WebRemoteService? _webRemote;
+    /// <summary>FR-59：当前打开的配对弹窗（单选，重复点菜单只激活）</summary>
+    private WebPairingForm? _webRemoteForm;
     /// <summary>托盘顶部「手机遥控：已连接」状态行（仅有已验签遥控心跳时显示）</summary>
     private readonly ToolStripMenuItem _remoteConnItem;
     /// <summary>「断开手机遥控」项：点击即关闭遥控开关并停止注入</summary>
@@ -488,6 +494,8 @@ public sealed class TrayContext : ApplicationContext
         {
             Checked = _settings.RemoteControlEnabled
         };
+        // FR-59 第二批（2026-12-25）：网页配对与会话入口，放在「允许手机遥控这台电脑」正下方。
+        _webRemoteItem = new ToolStripMenuItem("手机网页遥控", null, (_, _) => ShowWebRemotePairing());
         // 托盘端连接状态与一键断开（UI 规范 §4.3）：手机遥控页每 1.5 秒发验签心跳，
         // 5 秒内收到过心跳即视为已连接；设备名暂用「手机」（中继遥控帧不携带机型）。
         _remoteConnItem = new ToolStripMenuItem("手机遥控：已连接 手机") { Enabled = false, Visible = false };
@@ -559,6 +567,7 @@ public sealed class TrayContext : ApplicationContext
         menu.Items.Add(_autoDownloadItem);
         menu.Items.Add(_autoClipItem);
         menu.Items.Add(_remoteItem);
+        menu.Items.Add(_webRemoteItem);
         menu.Items.Add(_autoOpenCloudItem);
         menu.Items.Add(_startupItem);
         menu.Items.Add(_shellItem);
@@ -2590,6 +2599,8 @@ public sealed class TrayContext : ApplicationContext
             _relay.RequireAuthForLegacy = _settings.RemoteControlEnabled;
         }
         _remoteItem.Checked = _settings.RemoteControlEnabled;
+        // FR-59（2026-12-25）：网页会话与手机遥控共用开关；关闭立即暂停网页会话并定向通知 off。
+        _webRemote?.OnRemoteEnabledChanged(_settings.RemoteControlEnabled);
         // 立刻推一帧状态，已打开遥控页的手机会在下一个心跳周期前看到开关变化
         _relay?.SendRemoteState(CurrentRemoteState(),
             _settings.RemoteControlEnabled ? Environment.MachineName : string.Empty);
@@ -2614,6 +2625,126 @@ public sealed class TrayContext : ApplicationContext
                 Notify("已关闭手机的遥控权限", "来自中继的遥控与触控板指令都会被拒绝");
             }
             Log("[遥控] 已关闭");
+        }
+    }
+
+    /// <summary>
+    /// FR-59 第二批（2026-12-25）：打开「手机网页遥控」二维码配对弹窗（非模态，重复点菜单只激活）。
+    /// 每次新建窗口取一枚新码；关窗立即作废未使用 pending，已建立网页会话不受影响。
+    /// </summary>
+    private void ShowWebRemotePairing()
+    {
+        if (_exiting)
+        {
+            return;
+        }
+        var service = _webRemote;
+        if (service is null)
+        {
+            Notify("手机网页遥控暂不可用", "中继尚未就绪，请稍后再试");
+            return;
+        }
+        if (_webRemoteForm is { IsDisposed: false } existing)
+        {
+            if (!existing.Visible)
+            {
+                existing.Show();
+            }
+            existing.Activate();
+            return;
+        }
+        WebPairingForm form;
+        try
+        {
+            form = new WebPairingForm(() => service.RefreshPairing(), SiteBase, service.Room);
+        }
+        catch (Exception ex)
+        {
+            // 不把可能含内部细节的异常写进气泡；窗口创建/二维码生成失败给出可重试提示。
+            Log($"[网页遥控] 打开配对弹窗失败：{ex.GetType().Name}");
+            Notify("打开手机网页遥控失败", "请稍后重试");
+            return;
+        }
+        _webRemoteForm = form;
+        form.FormClosed += (_, _) =>
+        {
+            try
+            {
+                if (ReferenceEquals(_webRemote, service))
+                {
+                    service.InvalidatePairing();
+                }
+            }
+            catch
+            {
+                // 退出路径下失效清理失败不阻断关闭
+            }
+            if (ReferenceEquals(_webRemoteForm, form))
+            {
+                _webRemoteForm = null;
+            }
+        };
+        form.Show();
+        form.Activate();
+    }
+
+    /// <summary>
+    /// FR-59（2026-12-25）：把已验签且过白名单的网页动作封送到 UI 线程，用既有注入 API 真实执行。
+    /// 只支持 text / key；返回值严格取注入 API 的真实结果，不伪造成功，不自动重试。
+    /// </summary>
+    private void ExecuteWebRemoteCommand(string act, string text, string key, string mods, Action<bool> done)
+    {
+        var replied = 0;
+        void Reply(bool ok)
+        {
+            if (Interlocked.Exchange(ref replied, 1) != 0)
+            {
+                return;
+            }
+            try
+            {
+                done(ok);
+            }
+            catch
+            {
+                // 回执发送失败不影响托盘
+            }
+        }
+        if (_exiting)
+        {
+            Reply(false);
+            return;
+        }
+        try
+        {
+            RunOnUi(() =>
+            {
+                var ok = false;
+                try
+                {
+                    // 验签到执行之间开关可能被关闭：执行前再查一次，关闭即零注入。
+                    if (!_exiting && _settings.RemoteControlEnabled)
+                    {
+                        if (string.Equals(act, WebRemoteService.ActText, StringComparison.Ordinal))
+                        {
+                            ok = TextInjector.TypeText(text);
+                        }
+                        else if (string.Equals(act, WebRemoteService.ActKey, StringComparison.Ordinal))
+                        {
+                            ok = TextInjector.PressRemoteKey(key, mods);
+                        }
+                    }
+                }
+                catch
+                {
+                    ok = false;
+                }
+                Reply(ok);
+            });
+        }
+        catch
+        {
+            Reply(false);
         }
     }
 
@@ -3629,6 +3760,16 @@ public sealed class TrayContext : ApplicationContext
                 && !string.IsNullOrEmpty(_settings.RemoteControlKey)
                 ? _settings.RemoteControlKey
                 : string.Empty;
+            // FR-59 第二批（2026-12-25）：网页配对与内存会话。会话密钥每会话独立于手机遥控密钥，
+            // 不落盘、不写日志；只接收中继标记 _fromRole="webremote" 的帧。
+            var webRemote = new WebRemoteService(
+                room,
+                () => _settings.RemoteControlEnabled,
+                () => Environment.MachineName);
+            webRemote.SendFrame = frame => _relay?.SendWebFrame(frame);
+            webRemote.ExecuteRemote = ExecuteWebRemoteCommand;
+            _webRemote = webRemote;
+            _relay.OnWebRemoteFrame = root => _webRemote?.HandleFrame(root);
             // 已验签的遥控页心跳：托盘刷新连接状态行/断开菜单（后台线程写时间戳，Tick 在 UI 线程读取）
             _relay.OnRemoteActive = () => { _remoteLastSeenUtc = DateTime.UtcNow; };
             // FR-57 控制类动作（2026-12-19）：应用列表枚举与一键切焦点。
@@ -4752,6 +4893,16 @@ public sealed class TrayContext : ApplicationContext
         StopScreenAnnotation(); // 关批注遮罩/热键线程；再停语音，避免回调打到已释放对象
         _clipboardMonitor?.Dispose();
         _clipboardMonitor = null;
+        // FR-59（2026-12-25）：退出即关配对弹窗并作废旧码；会话只存内存，随进程结束失效。
+        try
+        {
+            _webRemoteForm?.Close();
+        }
+        catch
+        {
+            // 退出路径忽略关窗异常
+        }
+        _webRemote?.InvalidatePairing();
         _relay?.Dispose();
         _phone.Dispose();
         _icon.Visible = false;

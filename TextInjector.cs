@@ -522,6 +522,12 @@ internal static class TextInjector
         return Send(events.ToArray());
     }
 
+    /// <summary>
+    /// 网页遥控按键白名单（FR-59，2026-12-25）：复用手机遥控同一份语义键映射，避免两处白名单漂移。
+    /// </summary>
+    internal static bool IsAllowedRemoteKey(string key)
+        => !string.IsNullOrEmpty(key) && TryMapRemoteKey(key, out _, out _);
+
     /// <summary>语义键名 → Windows 虚拟键码 + 扫描码（白名单）</summary>
     private static bool TryMapRemoteKey(string key, out ushort vk, out ushort scan)
     {
