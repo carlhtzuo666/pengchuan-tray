@@ -358,7 +358,20 @@ internal sealed class DictationController : IDisposable
             _armedUntilTicks = hwnd == 0 ? 0 : Environment.TickCount64 + Math.Max(500, SendArmWindowMs);
         }
 
-        _log($"已键入 {text.Length} 字 → [{_sink.DescribeForeground()}]，双击左键可发送（{SendArmWindowMs}ms 内）");
+        // 未武装双击发送（如批注会话：hwnd=0，文字已写入当前标记说明）时如实记录去向，不打印「双击左键可发送」误导句式
+        var target = _sink.DescribeForeground();
+        if (hwnd != 0)
+        {
+            _log($"已键入 {text.Length} 字 → [{target}]，双击左键可发送（{SendArmWindowMs}ms 内）");
+        }
+        else if (target == "屏幕批注")
+        {
+            _log($"已键入 {text.Length} 字 → [{target}]（写入当前标记说明，不触发发送）");
+        }
+        else
+        {
+            _log($"已键入 {text.Length} 字 → [{target}]（未武装双击发送，不触发发送）");
+        }
         Finish(new DictationOutcome(true, text, "已键入，双击左键可发送"));
     }
 
