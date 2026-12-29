@@ -1168,7 +1168,7 @@ internal sealed class AnnotationOverlayForm : Form
             return;
         }
         var p = e.Location;
-        Focus();
+        FocusCanvas();
         // 语音引导条：仅胶囊（下载/重试）与失败态「×」响应；条其余区域无动作且不透传画布
         LayoutVoiceRect(ClientSize.Width, ClientSize.Height);
         if (IsVoiceGuideKind(_voiceKind) && _voiceRect.Contains(p))
@@ -1340,10 +1340,14 @@ internal sealed class AnnotationOverlayForm : Form
             CompleteSession();
             return true;
         }
-        if (AllowTextShortcuts())
+        // 说明框聚焦时 Tab 不再写入说明框：焦点回到画布（规范 §③ 键盘全集不占用 Tab）
+        if (keyData == Keys.Tab || keyData == (Keys.Shift | Keys.Tab))
         {
-            return base.ProcessCmdKey(ref msg, keyData);
+            FocusCanvas();
+            return true;
         }
+        // 会话快捷键优先于说明框：即使说明框聚焦，1–5 换色与 Ctrl+Z/Ctrl+Y 撤销/重做也由覆盖层处理；
+        // 普通字符输入与 Ctrl+C/V/A/X 等文本快捷键仍交给说明框。
         if (keyData == (Keys.Control | Keys.Z))
         {
             _session.Undo();
@@ -1354,27 +1358,40 @@ internal sealed class AnnotationOverlayForm : Form
             _session.Redo();
             return true;
         }
-        var code = keyData & Keys.KeyCode;
-        var digit = -1;
-        if (code >= Keys.D1 && code <= Keys.D5)
+        if ((keyData & Keys.Modifiers) == Keys.None)
         {
-            digit = code - Keys.D1;
-        }
-        else if (code >= Keys.NumPad1 && code <= Keys.NumPad5)
-        {
-            digit = code - Keys.NumPad1;
-        }
-        if (digit >= 0)
-        {
-            _color = AnnotationPalette.All[digit];
-            Invalidate();
-            return true;
+            var code = keyData & Keys.KeyCode;
+            var digit = -1;
+            if (code >= Keys.D1 && code <= Keys.D5)
+            {
+                digit = code - Keys.D1;
+            }
+            else if (code >= Keys.NumPad1 && code <= Keys.NumPad5)
+            {
+                digit = code - Keys.NumPad1;
+            }
+            if (digit >= 0)
+            {
+                _color = AnnotationPalette.All[digit];
+                Invalidate();
+                return true;
+            }
         }
         return base.ProcessCmdKey(ref msg, keyData);
     }
 
-    /// <summary>当前说明框获得焦点时不抢文本快捷键（Ctrl+Z/Ctrl+C 等留给输入框），仅 Enter/Esc 由本窗体处理。</summary>
-    private bool AllowTextShortcuts() => ActiveControl is TextBox;
+    /// <summary>把焦点从说明框收回画布（点击画布/工具条、按 Tab 时调用），使键盘快捷键可用。</summary>
+    private void FocusCanvas()
+    {
+        if (ActiveControl is TextBox)
+        {
+            ActiveControl = null;
+        }
+        if (!Focused)
+        {
+            Focus();
+        }
+    }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
