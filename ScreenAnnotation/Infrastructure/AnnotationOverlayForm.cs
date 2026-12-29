@@ -23,19 +23,33 @@ internal sealed class AnnotationOverlayForm : Form
     private const int SepWidth = 12;
     private const int DoneWidth = 64;
     private const int CancelWidth = 44;
-    private const int PanelWidth = 240;
+    // 展开态标记列表面板（FR-61 O1 UI 整改规范 2026-12-29 §3）：
+    // 全部内部尺寸/字号以 DIP（96 DPI 逻辑像素）定义，按覆盖层所在显示器 DeviceDpi/96 缩放；
+    // 面板外缘锚点（8px/16px）沿用既有物理像素口径，折叠条/工具条/语音条保持既有尺寸不变。
     private const int PanelGap = 8;
-    private const int PanelRowHeight = 72;
-    private const int PanelPad = 8;
-    private const int PanelCountHeight = 26;
-    private const int PanelBadge = 40;
-    private const int PanelThumbW = 96;
-    private const int PanelThumbH = 54;
-    private const int PanelBadgeToThumb = 6;
-    private const int PanelNoteOffsetX = 8 + PanelBadge + PanelBadgeToThumb + PanelThumbW + 6; // 156
-    private const int PanelNoteTop = 26;
-    private const int PanelNoteHeight = 38;
-    private const int PanelDeleteSize = 20;
+    private const float PanelWidthDip = 280f;
+    private const float PanelRowHeightDip = 144f;
+    private const float PanelPadDip = 8f;
+    private const float PanelEntryInsetDip = 4f;
+    private const float PanelCountHeightDip = 26f;
+    private const float PanelCountBottomDip = 4f;
+    private const float PanelBadgeDip = 40f;
+    private const float PanelBadgeTopDip = 13f; // 上段 54 高内垂直居中：6 + (54 - 40) / 2
+    private const float PanelUpperTopDip = 6f;
+    private const float PanelThumbWDip = 96f;
+    private const float PanelThumbHDip = 54f;
+    private const float PanelThumbLeftDip = 54f; // 8 + 40 + 6
+    private const float PanelNoteLeftDip = 8f;
+    private const float PanelNoteTopDip = 66f; // 上段 6 + 54 + 间距 6
+    private const float PanelNoteHeightDip = 68f;
+    private const float PanelDeleteDip = 20f;
+    private const float PanelDeleteInsetDip = 5f;
+    private const float PanelSelectedBorderDip = 2f;
+    private const float PanelSelectedRadiusDip = 6f;
+    private const float PanelNoteFontDip = 13f;
+    private const float PanelCountFontDip = 12f;
+    private const float PanelBadgeFontDip = 19f;
+    private const float PanelEmptyHeightDip = 40f;
     private const int PanelCollapsedW = 48;
     private const int PanelCollapsedH = 160;
     private const int VoiceBarHeight = 36;
@@ -99,8 +113,22 @@ internal sealed class AnnotationOverlayForm : Form
     private readonly Font _fontUi95;
     private readonly Font _fontUi90;
     private readonly Font _fontUi105;
-    private readonly Font _fontDigits;
+    private Font _fontDigits;
     private readonly Font _fontVoiceDot;
+    private Font _panelNoteFont;
+    /// <summary>
+    /// 实际赋给说明框 TextBox 的基准字体（仅在控件创建时设置，之后不改写）。
+    /// 托盘进程为 DPI-Unaware 而批注线程切到 PMv2 时，WinForms 在子控件挂到窗口时按
+    /// 实际窗口 DPI / 进程 DPI 自动放大显式字体（150%→×1.5、125%→×1.25）；这里预先除以该系数，
+    /// 使控件实际字号等于规范目标物理像素（150%→20px、125%→16px、100%→13px）。
+    /// 若进程本身 DPI 感知（系数为 1），则直接使用目标物理字号。
+    /// </summary>
+    private Font _noteBoxBaseFont;
+    private Font _panelCountFont;
+    /// <summary>DPI 变化重建字体时旧字体先退役，待窗体释放时统一 Dispose，避免子控件句柄仍引用旧字体。</summary>
+    private readonly List<Font> _retiredFonts = new();
+    private float _uiScale = 1f;
+    private int _uiDpi;
     private readonly System.Windows.Forms.Timer _timer;
 
     private RectangleF _toolbarRect;
@@ -180,7 +208,10 @@ internal sealed class AnnotationOverlayForm : Form
         _fontUi95 = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 13f);
         _fontUi90 = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 12f);
         _fontUi105 = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 14f);
-        _fontDigits = AnnotationTheme.PixelFont(AnnotationTheme.FontDigits, 19f, FontStyle.Bold);
+        _fontDigits = AnnotationTheme.PixelFont(AnnotationTheme.FontDigits, ScaleFontPx(PanelBadgeFontDip), FontStyle.Bold);
+        _panelNoteFont = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, ScaleFontPx(PanelNoteFontDip));
+        _noteBoxBaseFont = _panelNoteFont;
+        _panelCountFont = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, ScaleFontPx(PanelCountFontDip));
         _fontVoiceDot = AnnotationTheme.PixelFont(AnnotationTheme.FontDigits, 14f, FontStyle.Bold);
 
         AutoScaleMode = AutoScaleMode.None;
@@ -220,9 +251,110 @@ internal sealed class AnnotationOverlayForm : Form
         }
     }
 
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    /// <summary>DIP → 物理像素（四舍五入，0.5 进位：与规范 §3.2 几何尺寸列一致）。</summary>
+    private int Px(float dip) => (int)Math.Round(dip * _uiScale, MidpointRounding.AwayFromZero);
+
+    /// <summary>字体字号 DIP → 物理像素（.NET 默认四舍五入到偶数：与规范 §3.2 字号列一致）。</summary>
+    private float ScaleFontPx(float dip) => (float)Math.Round(dip * _uiScale);
+
+    /// <summary>
+    /// 覆盖层窗口所在显示器的实际 DPI。托盘进程清单为 DPI-Unaware（仅批注线程切到 PMv2），
+    /// 此时 WinForms 的 Form.DeviceDpi 会返回 96，必须直接向窗口查询 GetDpiForWindow（实测 150%→144、125%→120）。
+    /// </summary>
+    private int EffectiveDpi()
+    {
+        if (IsHandleCreated)
+        {
+            try
+            {
+                var dpi = (int)GetDpiForWindow(Handle);
+                if (dpi > 0)
+                {
+                    return dpi;
+                }
+            }
+            catch
+            {
+                // 老系统无该 API 时退回 WinForms 口径
+            }
+        }
+        var fallback = DeviceDpi;
+        return fallback > 0 ? fallback : 96;
+    }
+
+    /// <summary>按覆盖层所在显示器 DPI 刷新面板缩放与面板专用字体（DPI 变化时重排并重建字体）。</summary>
+    private void UpdateUiScale(bool force = false)
+    {
+        if (!IsHandleCreated)
+        {
+            return;
+        }
+        var dpi = EffectiveDpi();
+        var scale = dpi > 0 ? dpi / 96f : 1f;
+        if (!force && dpi == _uiDpi && _uiDpi != 0)
+        {
+            return;
+        }
+        _uiDpi = dpi;
+        _uiScale = scale;
+        RebuildPanelFonts();
+        DisposeThumbs();
+    }
+
+    private void RebuildPanelFonts()
+    {
+        var oldNote = _panelNoteFont;
+        var oldBase = _noteBoxBaseFont;
+        var oldCount = _panelCountFont;
+        var oldDigits = _fontDigits;
+        _panelNoteFont = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, ScaleFontPx(PanelNoteFontDip));
+        // WinForms 对子控件显式字体的自动 DPI 放大系数 = 实际窗口 DPI / 控件初始 DeviceDpi。
+        var baseDpi = DeviceDpi > 0 ? DeviceDpi : 96;
+        var winDpi = EffectiveDpi();
+        var autoScale = winDpi > 0 ? winDpi / (float)baseDpi : 1f;
+        var basePx = autoScale > 0.01f ? ScaleFontPx(PanelNoteFontDip) / autoScale : ScaleFontPx(PanelNoteFontDip);
+        _noteBoxBaseFont = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, basePx);
+        _panelCountFont = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, ScaleFontPx(PanelCountFontDip));
+        _fontDigits = AnnotationTheme.PixelFont(AnnotationTheme.FontDigits, ScaleFontPx(PanelBadgeFontDip), FontStyle.Bold);
+        foreach (var box in _noteBoxes)
+        {
+            // 已有句柄的控件字体已由 WinForms 按 DPI 缩放并缓存，不再改写（.NET 10 在该场景下不会清缓存）。
+            if (!box.IsHandleCreated)
+            {
+                box.Font = _noteBoxBaseFont;
+            }
+        }
+        _retiredFonts.Add(oldNote);
+        if (!ReferenceEquals(oldBase, oldNote))
+        {
+            _retiredFonts.Add(oldBase);
+        }
+        _retiredFonts.Add(oldCount);
+        _retiredFonts.Add(oldDigits);
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        UpdateUiScale(true);
+        Relayout();
+    }
+
+    protected override void OnDpiChanged(DpiChangedEventArgs e)
+    {
+        base.OnDpiChanged(e);
+        UpdateUiScale(true);
+        Relayout();
+    }
+
     protected override void OnShown(EventArgs e)
     {
         base.OnShown(e);
+        UpdateUiScale();
+        Relayout();
         Activate();
         Focus();
     }
@@ -501,6 +633,7 @@ internal sealed class AnnotationOverlayForm : Form
 
     private void RecomputeLayout()
     {
+        UpdateUiScale();
         var w = ClientSize.Width;
         var h = ClientSize.Height;
         if (w <= 0 || h <= 0)
@@ -578,14 +711,20 @@ internal sealed class AnnotationOverlayForm : Form
         _panelCollapsed = false;
         var marks = _session.Document.Marks;
         var count = marks.Count;
-        const float topPad = 8f;
-        var needH = count == 0 ? 40f : topPad + count * PanelRowHeight + PanelCountHeight + topPad;
+        var panelW = Px(PanelWidthDip);
+        var rowH = Px(PanelRowHeightDip);
+        var topPad = Px(PanelPadDip);
+        var countH = Px(PanelCountHeightDip);
+        var entryInset = Px(PanelEntryInsetDip);
+        var needH = count == 0
+            ? (float)Px(PanelEmptyHeightDip)
+            : topPad + count * rowH + countH + topPad;
         var maxPanelH = Math.Max(96f, Math.Min(h - 16f, _docClient.Height));
         var panelH = Math.Min(needH, maxPanelH);
         var px = _docClient.Right + PanelGap;
-        if (px + PanelWidth > w - 8f)
+        if (px + panelW > w - 8f)
         {
-            px = _docClient.Left - PanelGap - PanelWidth; // 右侧放不下 → 左侧外 8px
+            px = _docClient.Left - PanelGap - panelW; // 右侧放不下 → 左侧外 8px
         }
         var noRoom = px < 8f;
         if (noRoom)
@@ -600,7 +739,7 @@ internal sealed class AnnotationOverlayForm : Form
                 _visibleRows = 0;
                 return;
             }
-            px = Math.Max(8f, w - 8f - PanelWidth);
+            px = Math.Max(8f, w - 8f - panelW);
         }
         else
         {
@@ -608,15 +747,17 @@ internal sealed class AnnotationOverlayForm : Form
             _panelPinnedOpen = false;
         }
         var py = Math.Clamp(_docClient.Y, 8f, Math.Max(8f, h - 8f - panelH));
-        _panelRect = new RectangleF(px, py, PanelWidth, panelH);
-        _visibleRows = Math.Max(1, (int)Math.Floor((panelH - topPad - PanelCountHeight - topPad) / PanelRowHeight));
+        _panelRect = new RectangleF(px, py, panelW, panelH);
+        _visibleRows = Math.Max(1, (int)Math.Floor((panelH - topPad - countH - topPad) / rowH));
         _panelRowOffset = Math.Clamp(_panelRowOffset, 0, Math.Max(0, count - _visibleRows));
         var shown = Math.Min(_visibleRows, count - _panelRowOffset);
+        var delSize = Px(PanelDeleteDip);
+        var upperTop = Px(PanelUpperTopDip);
         for (var i = 0; i < shown; i++)
         {
             var idx = _panelRowOffset + i;
-            var entry = new RectangleF(px + 4f, py + topPad + i * PanelRowHeight, PanelWidth - 8f, PanelRowHeight);
-            var del = new RectangleF(entry.Right - 4f - PanelDeleteSize, entry.Y + 5f, PanelDeleteSize, PanelDeleteSize);
+            var entry = new RectangleF(px + entryInset, py + topPad + i * rowH, panelW - entryInset * 2f, rowH);
+            var del = new RectangleF(entry.Right - entryInset - delSize, entry.Y + upperTop, delSize, delSize);
             _panelRows.Add((idx, entry, del));
         }
     }
@@ -681,9 +822,53 @@ internal sealed class AnnotationOverlayForm : Form
 
     // ───────────────────────────── 子控件：说明输入框 ─────────────────────────────
 
+    /// <summary>
+    /// 说明输入框：保持 TextBox 既有属性和行为，仅补齐长说明在 ScrollBars=None 下的鼠标滚轮纵向滚动
+    /// （原生多行 Edit 无 WS_VSCROLL 时不响应 WM_MOUSEWHEEL；规范 §3.3 要求框内滚轮可纵向滚动）。
+    /// </summary>
+    private sealed class NoteTextBox : TextBox
+    {
+        private const uint EmLinesScroll = 0x00B6;
+        private const uint EmGetFirstVisibleLine = 0x00CE;
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            if (!IsHandleCreated || e.Delta == 0)
+            {
+                base.OnMouseWheel(e);
+                return;
+            }
+            var totalLines = GetLineFromCharIndex(Math.Max(0, TextLength - 1)) + 1;
+            var visibleLines = Math.Max(1, ClientSize.Height / Math.Max(1, Font.Height));
+            if (totalLines <= visibleLines)
+            {
+                base.OnMouseWheel(e);
+                return;
+            }
+            var wheelLines = SystemInformation.MouseWheelScrollLines;
+            if (wheelLines <= 0)
+            {
+                wheelLines = 3;
+            }
+            var notches = Math.Max(1, (int)Math.Round(Math.Abs(e.Delta) / 120.0));
+            var step = Math.Max(1, notches * wheelLines);
+            var first = (int)SendMessage(Handle, EmGetFirstVisibleLine, IntPtr.Zero, IntPtr.Zero);
+            var maxFirst = Math.Max(0, totalLines - visibleLines);
+            var target = Math.Clamp(first + (e.Delta < 0 ? step : -step), 0, maxFirst);
+            var diff = target - first;
+            if (diff != 0)
+            {
+                SendMessage(Handle, EmLinesScroll, IntPtr.Zero, (IntPtr)diff);
+            }
+        }
+    }
+
     private TextBox CreateNoteBox()
     {
-        var box = new TextBox
+        var box = new NoteTextBox
         {
             Multiline = true,
             AcceptsReturn = false,
@@ -691,7 +876,7 @@ internal sealed class AnnotationOverlayForm : Form
             BorderStyle = BorderStyle.None,
             BackColor = Color.FromArgb(38, 44, 52),
             ForeColor = Color.White,
-            Font = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 13f),
+            Font = _noteBoxBaseFont,
             PlaceholderText = "填写说明，或按住说话",
             MaxLength = 2000,
             ScrollBars = ScrollBars.None,
@@ -764,11 +949,12 @@ internal sealed class AnnotationOverlayForm : Form
                 {
                     continue;
                 }
+                var noteLeft = Px(PanelNoteLeftDip);
                 var noteRect = new Rectangle(
-                    (int)entry.X + PanelNoteOffsetX,
-                    (int)entry.Y + PanelNoteTop,
-                    Math.Max(24, (int)entry.Width - PanelNoteOffsetX - 6),
-                    PanelNoteHeight);
+                    (int)entry.X + noteLeft,
+                    (int)entry.Y + Px(PanelNoteTopDip),
+                    Math.Max(Px(24f), (int)entry.Width - noteLeft * 2),
+                    Px(PanelNoteHeightDip));
                 if (box.Bounds != noteRect)
                 {
                     box.Bounds = noteRect;
@@ -990,8 +1176,13 @@ internal sealed class AnnotationOverlayForm : Form
         var marks = _session.Document.Marks;
         if (_panelRows.Count == 0)
         {
-            AnnotationTheme.DrawTextLeft(g, "暂无标记，画一笔试试", _fontUi90, Color.FromArgb(170, 182, 196), new RectangleF(_panelRect.X + 10f, _panelRect.Y + 8f, _panelRect.Width - 20f, 24f));
+            AnnotationTheme.DrawTextLeft(g, "暂无标记，画一笔试试", _panelCountFont, Color.FromArgb(170, 182, 196), new RectangleF(_panelRect.X + Px(10f), _panelRect.Y + Px(PanelPadDip), _panelRect.Width - Px(20f), Px(24f)));
         }
+        var badgeSize = Px(PanelBadgeDip);
+        var thumbW = Px(PanelThumbWDip);
+        var thumbH = Px(PanelThumbHDip);
+        var deleteInset = Px(PanelDeleteInsetDip);
+        var deletePen = Math.Max(1, Px(2f));
         foreach (var (index, entry, del) in _panelRows)
         {
             if (index < 0 || index >= marks.Count)
@@ -1001,33 +1192,34 @@ internal sealed class AnnotationOverlayForm : Form
             var mark = marks[index];
             if (index == _session.SelectedIndex)
             {
-                AnnotationTheme.DrawRound(g, entry, 6f, AnnotationTheme.Green, 2f);
+                AnnotationTheme.DrawRound(g, entry, Px(PanelSelectedRadiusDip), AnnotationTheme.Green, Px(PanelSelectedBorderDip));
             }
-            // 序号徽标：40×40 绿圆白字
-            var badge = new RectangleF(entry.X + 8f, entry.Y + 12f, PanelBadge, PanelBadge);
+            // 序号徽标：40 DIP 绿圆白字（沿上段 54 DIP 垂直居中）
+            var badge = new RectangleF(entry.X + Px(PanelPadDip), entry.Y + Px(PanelBadgeTopDip), badgeSize, badgeSize);
             using (var brush = new SolidBrush(AnnotationTheme.Green))
             {
                 g.FillEllipse(brush, badge);
             }
             AnnotationTheme.DrawTextCentered(g, mark.Index.ToString(), _fontDigits, Color.White, badge);
-            // 裁剪缩略图 96×54
+            // 裁剪缩略图 96×54 DIP
             var thumb = ThumbFor(index, mark);
-            var thumbRect = new RectangleF(entry.X + 8f + PanelBadge + PanelBadgeToThumb, entry.Y + 9f, PanelThumbW, PanelThumbH);
+            var thumbRect = new RectangleF(entry.X + Px(PanelThumbLeftDip), entry.Y + Px(PanelUpperTopDip), thumbW, thumbH);
             if (thumb is not null)
             {
                 g.DrawImage(thumb, thumbRect);
             }
-            // 删除「×」：条目右上角 20×20
-            using (var pen = new Pen(Color.FromArgb(200, 215, 230), 2f))
+            // 删除「×」：条目右上角 20×20 DIP（线条随 DPI 等比放大）
+            using (var pen = new Pen(Color.FromArgb(200, 215, 230), deletePen))
             {
-                g.DrawLine(pen, del.X + 5f, del.Y + 5f, del.Right - 5f, del.Bottom - 5f);
-                g.DrawLine(pen, del.Right - 5f, del.Y + 5f, del.X + 5f, del.Bottom - 5f);
+                g.DrawLine(pen, del.X + deleteInset, del.Y + deleteInset, del.Right - deleteInset, del.Bottom - deleteInset);
+                g.DrawLine(pen, del.Right - deleteInset, del.Y + deleteInset, del.X + deleteInset, del.Bottom - deleteInset);
             }
         }
-        // 底部计数（空态面板仅 40px 高，与空态提示重叠，故空态不画计数）
+        // 底部计数（空态面板较矮，与空态提示重叠，故空态不画计数）
         if (marks.Count > 0)
         {
-            AnnotationTheme.DrawTextLeft(g, $"标记数：{marks.Count}", _fontUi90, Color.FromArgb(200, 212, 226), new RectangleF(_panelRect.X + 10f, _panelRect.Bottom - PanelCountHeight - 4f, _panelRect.Width - 20f, PanelCountHeight));
+            var countH = Px(PanelCountHeightDip);
+            AnnotationTheme.DrawTextLeft(g, $"标记数：{marks.Count}", _panelCountFont, Color.FromArgb(200, 212, 226), new RectangleF(_panelRect.X + Px(10f), _panelRect.Bottom - countH - Px(PanelCountBottomDip), _panelRect.Width - Px(20f), countH));
         }
     }
 
@@ -1128,17 +1320,19 @@ internal sealed class AnnotationOverlayForm : Form
         try
         {
             using var crop = AnnotationRenderer.RenderMarkCrop(_docImage, mark);
-            var bmp = new Bitmap(PanelThumbW, PanelThumbH, PixelFormat.Format32bppArgb);
+            var thumbW = Math.Max(1, Px(PanelThumbWDip));
+            var thumbH = Math.Max(1, Px(PanelThumbHDip));
+            var bmp = new Bitmap(thumbW, thumbH, PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(bmp))
             {
                 g.Clear(Color.FromArgb(45, 52, 62));
                 g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                 g.PixelOffsetMode = PixelOffsetMode.Half;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                var ratio = Math.Min((float)PanelThumbW / crop.Width, (float)PanelThumbH / crop.Height);
+                var ratio = Math.Min((float)thumbW / crop.Width, (float)thumbH / crop.Height);
                 var dw = Math.Max(1, (int)(crop.Width * ratio));
                 var dh = Math.Max(1, (int)(crop.Height * ratio));
-                g.DrawImage(crop, (PanelThumbW - dw) / 2, (PanelThumbH - dh) / 2, dw, dh);
+                g.DrawImage(crop, (thumbW - dw) / 2, (thumbH - dh) / 2, dw, dh);
             }
             _thumbs[index] = bmp;
             return bmp;
@@ -1611,6 +1805,17 @@ internal sealed class AnnotationOverlayForm : Form
             _fontUi90.Dispose();
             _fontUi105.Dispose();
             _fontDigits.Dispose();
+            _panelNoteFont.Dispose();
+            if (!ReferenceEquals(_noteBoxBaseFont, _panelNoteFont))
+            {
+                _noteBoxBaseFont.Dispose();
+            }
+            _panelCountFont.Dispose();
+            foreach (var font in _retiredFonts)
+            {
+                font.Dispose();
+            }
+            _retiredFonts.Clear();
             _fontVoiceDot.Dispose();
         }
         base.Dispose(disposing);
