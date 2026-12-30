@@ -8,9 +8,10 @@ namespace PengchuanTray.ScreenAnnotation.Infrastructure;
 /// <summary>
 /// 批注素材浮动托盘（UI 规范 v1 §⑥）：收起态 260×48（左下「批注素材 N」+ 最近 2 张缩略图 48×32 + 加号 + 展开箭头），
 /// 展开态 320×360（标题/加号/固定/收起 + 页码与翻页 24×24 + 两列 120×75 缩略图（下方标注「标记 N」）+ 底部
-/// 复制图片/复制说明/打包 zip）。可拖动整窗、可固定置顶、可右键（预览／复制图片／复制说明／删除该张／清空全部），
-/// 缩略图按住拖出即 DoDragDrop(FileDrop) 到资源管理器或聊天窗。
+/// 复制图片/复制说明/打包 zip）。可拖动整窗、可固定置顶、可右键（预览／复制图片／复制说明／通过贴传发到手机／
+/// 上传到云端／删除该张／清空全部），缩略图按住拖出即 DoDragDrop(FileDrop) 到资源管理器或聊天窗。
 /// 本窗体在托盘 UI 线程创建，尺寸常量即逻辑像素（主进程 DPI 无关模式由系统缩放）；删除/清空后通过回调通知宿主刷新其它窗口。
+/// R6 二期批次1：发手机/上传云端只通过注入回调触发，发送逻辑在独立 AnnotationShare 模块，不写进 ScreenAnnotation 核心。
 /// </summary>
 internal sealed class AnnotationMaterialsTrayForm : Form
 {
@@ -27,6 +28,9 @@ internal sealed class AnnotationMaterialsTrayForm : Form
     private readonly Action<string, string>? _notify;
     private readonly Action<string>? _log;
     private readonly Action? _onChanged;
+    private readonly Action<AnnotationDocument>? _sendToPhone;
+    private readonly Action<AnnotationDocument>? _uploadToCloud;
+    private readonly Func<bool>? _isPhoneConnected;
 
     private readonly Font _font = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 12f);
     private readonly Font _fontSmall = AnnotationTheme.PixelFont(AnnotationTheme.FontUi, 11f);
@@ -70,13 +74,19 @@ internal sealed class AnnotationMaterialsTrayForm : Form
         Action<AnnotationDocument?> openList,
         Action<string, string>? notify = null,
         Action<string>? log = null,
-        Action? onChanged = null)
+        Action? onChanged = null,
+        Action<AnnotationDocument>? sendToPhone = null,
+        Action<AnnotationDocument>? uploadToCloud = null,
+        Func<bool>? isPhoneConnected = null)
     {
         _store = store;
         _openList = openList;
         _notify = notify;
         _log = log;
         _onChanged = onChanged;
+        _sendToPhone = sendToPhone;
+        _uploadToCloud = uploadToCloud;
+        _isPhoneConnected = isPhoneConnected;
 
         AutoScaleMode = AutoScaleMode.None;
         FormBorderStyle = FormBorderStyle.None;
@@ -542,11 +552,19 @@ internal sealed class AnnotationMaterialsTrayForm : Form
         }
     }
 
-    /// <summary>右键菜单（逐字：预览／复制图片／复制说明／删除该张／清空全部）。</summary>
+    /// <summary>右键菜单（预览／复制图片／复制说明／通过贴传发到手机／上传到云端／删除该张／清空全部）。</summary>
     private void ShowContextMenu(Point location, int docIndex)
+    {
+        var menu = BuildContextMenu(docIndex);
+        menu.Show(this, location);
+    }
+
+    /// <summary>构造右键菜单（独立方法便于隔离验证菜单项可见/可点/禁用态，不改变实际菜单行为）。</summary>
+    internal ContextMenuStrip BuildContextMenu(int docIndex)
     {
         var doc = DocAt(docIndex);
         var menu = new ContextMenuStrip();
+        menu.ShowItemToolTips = true;
         menu.Items.Add(new ToolStripMenuItem("预览", null, (_, _) =>
         {
             if (doc is not null)
@@ -556,6 +574,34 @@ internal sealed class AnnotationMaterialsTrayForm : Form
         }) { Enabled = doc is not null });
         menu.Items.Add(new ToolStripMenuItem("复制图片", null, (_, _) => CopyImageFor(docIndex)) { Enabled = doc is not null });
         menu.Items.Add(new ToolStripMenuItem("复制说明", null, (_, _) => CopyNoteFor(docIndex)) { Enabled = doc is not null });
+        menu.Items.Add(new ToolStripSeparator());
+
+        // R6：发手机/上传云端（禁用态给明确提示，未连接/未配置由注入的发送模块弹气泡说明）
+        var phoneReady = _isPhoneConnected?.Invoke() ?? true;
+        var sendItem = new ToolStripMenuItem("通过贴传发到手机", null, (_, _) => RequestSendToPhone(doc))
+        {
+            Enabled = doc is not null && _sendToPhone is not null,
+            ToolTipText = doc is null
+                ? "先保存一张批注素材"
+                : _sendToPhone is null
+                    ? "贴传发手机不可用"
+                    : phoneReady
+                        ? "把素材整包 zip 经贴传局域网通道发到手机"
+                        : "未发现手机：点击后仍会重新探测并提示连接方法"
+        };
+        menu.Items.Add(sendItem);
+        var cloudItem = new ToolStripMenuItem("上传到云端", null, (_, _) => RequestUploadToCloud(doc))
+        {
+            Enabled = doc is not null && _uploadToCloud is not null,
+            ToolTipText = doc is null
+                ? "先保存一张批注素材"
+                : _uploadToCloud is null
+                    ? "上传云端不可用"
+                    : "把素材整包 zip 上传到云端并生成下载链接（约 1 小时有效）"
+        };
+        menu.Items.Add(cloudItem);
+        menu.Items.Add(new ToolStripSeparator());
+
         menu.Items.Add("删除该张", null, (_, _) =>
         {
             if (doc is not null)
@@ -564,7 +610,45 @@ internal sealed class AnnotationMaterialsTrayForm : Form
             }
         }).Enabled = doc is not null;
         menu.Items.Add("清空全部", null, (_, _) => ConfirmClearAll()).Enabled = _docs.Count > 0;
-        menu.Show(this, location);
+        return menu;
+    }
+
+    /// <summary>右键「通过贴传发到手机」：只调用注入回调，发送逻辑独立在 AnnotationShare 模块。</summary>
+    private void RequestSendToPhone(AnnotationDocument? doc)
+    {
+        if (doc is null || _sendToPhone is null)
+        {
+            return;
+        }
+        try
+        {
+            _log?.Invoke($"批注素材: 右键通过贴传发到手机 {doc.Id}");
+            _sendToPhone(doc);
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"批注素材: 触发发到手机失败 {ex.GetType().Name}: {ex.Message}");
+            _notify?.Invoke("发送失败", "发到手机未能启动，素材未改动");
+        }
+    }
+
+    /// <summary>右键「上传到云端」：只调用注入回调，上传逻辑独立在 AnnotationShare 模块。</summary>
+    private void RequestUploadToCloud(AnnotationDocument? doc)
+    {
+        if (doc is null || _uploadToCloud is null)
+        {
+            return;
+        }
+        try
+        {
+            _log?.Invoke($"批注素材: 右键上传到云端 {doc.Id}");
+            _uploadToCloud(doc);
+        }
+        catch (Exception ex)
+        {
+            _log?.Invoke($"批注素材: 触发上传云端失败 {ex.GetType().Name}: {ex.Message}");
+            _notify?.Invoke("上传失败", "上传云端未能启动，素材未改动");
+        }
     }
 
     private void CopyImageFor(int index)

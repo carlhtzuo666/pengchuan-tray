@@ -431,6 +431,8 @@ public sealed class TrayContext : ApplicationContext
     private ScreenAnnotation.Infrastructure.AnnotationMaterialsForm? _materialsForm;
     /// <summary>批注素材浮动托盘（收起 260×48 / 展开 320×360；托盘线程持有）</summary>
     private ScreenAnnotation.Infrastructure.AnnotationMaterialsTrayForm? _materialsTray;
+    /// <summary>批注素材外发服务（R6 二期批次1：发手机/上传云端，独立 AnnotationShare 模块）</summary>
+    private AnnotationShare.AnnotationShareService? _annotationShare;
     private ScreenAnnotation.Infrastructure.AnnotationSettingsForm? _settingsForm;
     /** 状态外化：只读状态行（手机/中继/健康度），不可点击 */
     private readonly ToolStripMenuItem _healthItem;
@@ -3098,12 +3100,24 @@ public sealed class TrayContext : ApplicationContext
             if (_materialsTray is null || _materialsTray.IsDisposed)
             {
                 var store = new ScreenAnnotation.Infrastructure.AnnotationStore(_settings);
+                var shareService = new AnnotationShare.AnnotationShareService(
+                    store,
+                    ResolvePhone,
+                    () => _discovery.ProbeHttpAsync(),
+                    _phone,
+                    _settings.ApiBaseUrl,
+                    Log,
+                    UiNotify);
+                _annotationShare = shareService;
                 var trayForm = new ScreenAnnotation.Infrastructure.AnnotationMaterialsTrayForm(
                     store,
                     doc => ShowAnnotationMaterialsList(doc, store),
                     (title, text) => Notify(title, text),
                     Log,
-                    RefreshAnnotationMaterialsViews);
+                    RefreshAnnotationMaterialsViews,
+                    doc => shareService.SendToPhone(doc),
+                    doc => shareService.UploadToCloud(doc),
+                    () => ResolvePhone() is not null);
                 trayForm.FormClosed += (_, _) =>
                 {
                     if (!_suppressMaterialsTrayCloseFlag && ReferenceEquals(_materialsTray, trayForm))
